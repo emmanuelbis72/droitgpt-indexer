@@ -2,14 +2,17 @@
 import express from "express";
 import {
   getPaymentConfig,
-  getPaymentStatus,
+  getOwnedPaymentStatus,
   handleFlexPayCallback,
   initiateMobileMoneyPayment,
   paymentErrorResponse,
   recoverPaymentByPhone,
 } from "../core/flexpayPayments.js";
 
+import { paymentIdentity, requirePaymentIdentity } from "../core/paymentIdentity.js";
+
 const router = express.Router();
+router.use(["/mobile-money", "/recover", "/status"], requirePaymentIdentity);
 
 router.get("/health", (_req, res) => {
   const config = getPaymentConfig();
@@ -45,9 +48,7 @@ router.post("/mobile-money", async (req, res) => {
       phone: req.body?.phone,
       customerName: req.body?.customerName,
       customerEmail: req.body?.customerEmail,
-      userEmail: req.headers?.["x-user-email"],
-      userId: req.headers?.["x-user-id"],
-      userKey: req.headers?.["x-generation-user"] || req.headers?.["x-droitgpt-user"],
+      ...paymentIdentity(req),
     });
 
     return res.status(202).json({
@@ -67,15 +68,13 @@ router.post("/recover", async (req, res) => {
     const payment = await recoverPaymentByPhone({
       documentType: req.body?.documentType,
       phone: req.body?.phone,
-      userEmail: req.headers?.["x-user-email"],
-      userId: req.headers?.["x-user-id"],
-      userKey: req.headers?.["x-generation-user"] || req.headers?.["x-droitgpt-user"],
+      ...paymentIdentity(req),
     });
     if (!payment) {
       return res.status(404).json({
         ok: false,
         error: "PAYMENT_RECOVERY_NOT_FOUND",
-        details: "Aucun paiement confirmé et récupérable n'a été trouvé avec ce numéro.",
+        details: "Aucun paiement confirme et non utilise n'a ete trouve pour votre compte. Pour un document deja lance mais indisponible, contactez le support sans repayer.",
       });
     }
     return res.json({ ok: true, payment });
@@ -88,7 +87,7 @@ router.post("/recover", async (req, res) => {
 
 router.get("/status/:orderNumber", async (req, res) => {
   try {
-    const payment = await getPaymentStatus(req.params.orderNumber);
+    const payment = await getOwnedPaymentStatus(req, req.params.orderNumber);
     if (!payment) return res.status(404).json({ ok: false, error: "PAYMENT_NOT_FOUND" });
     return res.json({ ok: true, payment });
   } catch (error) {
@@ -100,8 +99,8 @@ router.get("/status/:orderNumber", async (req, res) => {
 
 router.post("/flexpay/callback", async (req, res) => {
   try {
-    const payment = await handleFlexPayCallback(req.body || {});
-    return res.json({ ok: true, payment });
+    await handleFlexPayCallback(req.body || {});
+    return res.json({ ok: true });
   } catch (error) {
     console.error("[PAYMENTS] callback failed", String(error?.message || error));
     const out = paymentErrorResponse(error);

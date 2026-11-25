@@ -1,12 +1,12 @@
 // bp/routes/generateGrantsManagement.js
 import express from "express";
-import { generateGrantsManagementWorkspace, buildDemoGrantsWorkspace } from "../core/grantsOrchestrator.js";
+import { generateGrantsManagementWorkspace } from "../core/grantsOrchestrator.js";
 import { writeGrantsManagementPdf } from "../core/grantsPdfAssembler.js";
 import { normalizeLang, safeStr } from "../core/sanitize.js";
 import { makeJobId, getJob } from "../core/jobStore.js";
-import { enqueueGenerationJob } from "../core/generationQueue.js";
+import { enqueuePaidGenerationJob } from "../core/paidGeneration.js";
 import { ensureJobAccess } from "../core/jobAccess.js";
-import { consumePaymentForGeneration, verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
+import { claimPaymentForGeneration, consumePaymentForGeneration, verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
 import { rememberGeneratedDocument } from "../core/generatedDocumentTracker.js";
 import { generateGrantApplicationAnswers, normalizeQuestions } from "../core/grantsApplicationAssistant.js";
 import grantsDiscoveryRoute from "./grantsDiscovery.js";
@@ -58,6 +58,10 @@ router.post("/application-assistant", async (req, res) => {
       });
     }
 
+    const jobId = makeJobId();
+    const reservation = await claimPaymentForGeneration(req, "funding_application", jobId);
+    if (!reservation.ok) return res.status(reservation.statusCode).json(reservation.body);
+    await consumePaymentForGeneration(reservation.orderNumber, { documentType: "funding_application", jobId });
     const result = await generateGrantApplicationAnswers({
       lang,
       companyProfile,
@@ -120,12 +124,6 @@ router.post("/", async (req, res) => {
         ? `${ctx.projectName} - AI Assisted Grants Management`
         : `${ctx.projectName} - Gestion de subventions assistee par IA`;
 
-    if (req.body?.test === true) {
-      const workspace = buildDemoGrantsWorkspace(ctx);
-      if (output === "json") return res.json({ ok: true, title, lang, ctx, workspace });
-      return writeGrantsManagementPdf({ res, title, ctx, workspace });
-    }
-
     if (!ctx.projectName || !ctx.goal) {
       return res.status(400).json({
         error: "INVALID_INPUT",
@@ -139,7 +137,7 @@ router.post("/", async (req, res) => {
     }
 
     const id = makeJobId();
-    const queued = await enqueueGenerationJob({
+    const queued = await enqueuePaidGenerationJob({
       req,
       jobId: id,
       namespace: JOB_NAMESPACE,
@@ -157,10 +155,6 @@ router.post("/", async (req, res) => {
       return res.status(queued.statusCode || 429).json(queued.body);
     }
 
-    await consumePaymentForGeneration(paymentCheck.orderNumber, {
-      documentType: "grants_management",
-      jobId: id,
-    });
     await rememberGeneratedDocument(req, {
       jobId: id,
       documentType: "grants_management",

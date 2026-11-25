@@ -1,6 +1,8 @@
 // bp/core/flexpayPayments.js
 import crypto from "node:crypto";
-import { getJob, nowMs, patchJob, putJob } from "./jobStore.js";
+import { paymentIdentity } from "./paymentIdentity.js";
+import { readPaymentClaim, reservePaymentClaim, releasePaymentClaim } from "./paymentClaims.js";
+import { getJob, putJob } from "./jobStore.js";
 import { normalizeQdrantBaseUrl, qdrantUrlErrorHint } from "./qdrantUrl.js";
 
 const PAYMENT_NAMESPACE = "payments";
@@ -9,6 +11,8 @@ const QDRANT_PAYMENT_COLLECTION = process.env.QDRANT_PAYMENTS_COLLECTION || "dro
 const QDRANT_VECTOR_SIZE = 4;
 
 const DOCUMENTS = {
+  legal_document: { label: "Document juridique", envBase: "PAYMENT_PRICE_LEGAL_DOCUMENT", prefix: "LEGAL" },
+  funding_application: { label: "Brouillon de candidature", envBase: "PAYMENT_PRICE_FUNDING_APPLICATION", prefix: "CAND" },
   businessplan: {
     label: "Plan d'affaires Premium",
     envBase: "PAYMENT_PRICE_BUSINESSPLAN",
@@ -115,7 +119,7 @@ function readPrice(documentType) {
   const defaultRaw =
     process.env[`PAYMENT_DEFAULT_PRICE_${currency}`] ||
     process.env.PAYMENT_DEFAULT_PRICE ||
-    (currency === "USD" ? "3" : "");
+    (currency === "USD" ? (documentType === "businessplan_pack" ? "20" : "3") : "");
   const defaultAmount = Number(String(defaultRaw).replace(/,/g, "."));
   if (Number.isFinite(defaultAmount) && defaultAmount > 0) {
     return { amount: defaultAmount, currency, envKey: "PAYMENT_DEFAULT_PRICE" };
@@ -177,7 +181,7 @@ function isFlexPayEnabled() {
 }
 
 export function isPaymentRequired() {
-  return envBool("FLEXPAY_PAYMENT_REQUIRED", false);
+  return process.env.NODE_ENV === "production" || Boolean(process.env.RENDER) || envBool("FLEXPAY_PAYMENT_REQUIRED", true);
 }
 
 export function getPaymentConfig() {
@@ -185,7 +189,9 @@ export function getPaymentConfig() {
   const merchant = getMerchant();
   const callbackUrl = getCallbackUrl();
   const enabled = isFlexPayEnabled();
-  const configured = Boolean(enabled && token && merchant && getMobileUrl() && getCheckBaseUrl() && callbackUrl);
+  const authConfigured = Boolean(process.env.JWT_ACCESS_SECRET || process.env.AUTH_JWT_SECRET);
+  const claimsConfigured = !(process.env.NODE_ENV === "production" || process.env.RENDER) || Boolean(process.env.REDIS_URL);
+  const configured = Boolean(enabled && token && merchant && getMobileUrl() && getCheckBaseUrl() && callbackUrl && authConfigured && claimsConfigured);
   const currency = getCurrency();
 
   const documents = Object.entries(DOCUMENTS).reduce((acc, [key, doc]) => {
@@ -214,6 +220,8 @@ export function getPaymentConfig() {
       callbackUrl: !callbackUrl,
       mobileUrl: !getMobileUrl(),
       checkUrl: !getCheckBaseUrl(),
+      auth: !authConfigured,
+      paymentClaims: !claimsConfigured,
     },
   };
 }
@@ -256,28 +264,6 @@ function inferDocumentTypeFromReference(reference) {
   return "";
 }
 
-function jobNamespaceForDocumentType(documentType) {
-  const type = normalizeDocumentType(documentType);
-  if (type === "businessplan") return "bp";
-  if (type === "memoire") return "memoire";
-  if (type === "ngo_project") return "ngo";
-  if (type === "grants_management") return "grants";
-  if (type === "excel_app") return "excel";
-  if (type === "businessplan_pack") return "payments";
-  return "excel";
-}
-
-async function consumedJobExists(payment = {}) {
-  const jobId = clean(payment.consumedByJobId, 120);
-  if (!jobId) return false;
-  try {
-    const job = await getJob(jobId, { namespace: jobNamespaceForDocumentType(payment.documentType) });
-    return Boolean(job);
-  } catch {
-    return false;
-  }
-}
-
 function publicPayment(record) {
   if (!record) return null;
   return {
@@ -303,15 +289,21 @@ function paymentRecoverySort(a, b) {
 }
 
 function paymentOwnerMatches(record = {}, input = {}) {
-  const savedUserKey = clean(record.userKey, 260);
-  const requestUserKey = clean(input.userKey, 260);
-  if (savedUserKey.startsWith("user:")) return savedUserKey === requestUserKey;
+  // Legacy unbound orders require manual support, never ownership by phone alone.
+  if (record.userKey?.startsWith("user:")) return record.userKey === input.userKey;
+  if (record.userId) return record.userId === input.userId;
+  return false;
+}
 
-  const savedEmail = clean(record.userEmail || record.customerEmail, 260).toLowerCase();
-  const requestEmail = clean(input.userEmail || input.customerEmail, 260).toLowerCase();
-  if (savedEmail && requestEmail) return savedEmail === requestEmail;
-
-  return true;
+export async function getOwnedPaymentStatus(req, orderNumber) {
+  const identity = paymentIdentity(req);
+  const record = await getStoredPayment(orderNumber);
+  if (!record || !paymentOwnerMatches(record, identity)) {
+    throw Object.assign(new Error("PAYMENT_NOT_FOUND"), { statusCode: 404 });
+  }
+  const payment = await getPaymentStatus(orderNumber);
+  const claim = await readPaymentClaim(orderNumber);
+  return claim && payment ? { ...payment, consumedAt: payment.consumedAt || claim.createdAt } : payment;
 }
 
 async function flexFetchJson(url, options = {}) {
@@ -332,6 +324,10 @@ async function flexFetchJson(url, options = {}) {
       err.statusCode = 502;
       err.providerStatus = response.status;
       err.providerBody = json || text;
+      // Keep raw provider responses server-side: they may contain sensitive data.
+      err.details = [401, 403].includes(response.status)
+        ? "FlexPay refuse l'authentification du serveur. L'administrateur doit verifier les identifiants et les autorisations du compte marchand."
+        : "Le service de paiement FlexPay est indisponible ou a refuse la requete. Veuillez reessayer plus tard.";
       throw err;
     }
     return json || { raw: text };
@@ -339,7 +335,14 @@ async function flexFetchJson(url, options = {}) {
     if (error?.name === "AbortError") {
       const err = new Error("FLEXPAY_TIMEOUT");
       err.statusCode = 504;
+      err.details = "FlexPay n'a pas repondu a temps. Verifiez toute transaction deja en cours avant de lancer un nouveau paiement.";
       throw err;
+    }
+    if (error instanceof TypeError && error.message === "fetch failed") {
+      throw Object.assign(new Error("FLEXPAY_UNREACHABLE"), {
+        statusCode: 502,
+        details: "Le serveur ne parvient pas a joindre FlexPay. Veuillez reessayer plus tard.",
+      });
     }
     throw error;
   } finally {
@@ -535,6 +538,8 @@ async function patchStoredPayment(orderNumber, patch = {}) {
 
 export async function initiateMobileMoneyPayment(input = {}) {
   assertFlexPayReady();
+  // Do not request money if the service cannot safely reserve its eventual use.
+  await readPaymentClaim("__readiness__");
 
   const documentType = normalizeDocumentType(input.documentType);
   if (!documentType) {
@@ -647,13 +652,14 @@ export async function recoverPaymentByPhone(input = {}) {
   });
 
   for (const candidate of candidates.slice(0, 25)) {
+    if (!paymentOwnerMatches(candidate, input)) continue;
     await getPaymentStatus(candidate.orderNumber).catch(() => null);
     const fullPayment = (await getStoredPayment(candidate.orderNumber)) || candidate;
     const paymentType = normalizeDocumentType(fullPayment.documentType);
     if (!paymentOwnerMatches(fullPayment, input)) continue;
     if (paymentType !== documentType || fullPayment.phone !== phone || fullPayment.status !== "paid") continue;
-    const relatedJobExists = fullPayment.consumedAt ? await consumedJobExists(fullPayment) : false;
-    if (!fullPayment.consumedAt || !relatedJobExists) {
+    const claim = await readPaymentClaim(fullPayment.orderNumber);
+    if (!fullPayment.consumedAt && !claim) {
       return publicPayment(fullPayment);
     }
   }
@@ -686,8 +692,8 @@ export async function refreshPaymentStatus(orderNumber) {
     reference,
     documentType: documentType || current?.documentType || "unknown",
     status: nextStatus,
-    amount: Number(tx.amount || current?.amount || 0) || current?.amount || null,
-    currency: clean(tx.currency || current?.currency || getCurrency(), 8),
+    amount: nextStatus === "paid" ? Number(tx.amount) || 0 : current?.amount || null,
+    currency: nextStatus === "paid" ? clean(tx.currency, 8).toUpperCase() : current?.currency || getCurrency(),
     provider: "flexpay",
     message: clean(provider?.message || current?.message || "", 500),
     rawCheck: provider,
@@ -706,15 +712,15 @@ export async function getPaymentStatus(orderNumber) {
   let record = await getStoredPayment(id);
   if (!record && getPaymentConfig().configured) {
     try {
-      return refreshPaymentStatus(id);
+      return await refreshPaymentStatus(id);
     } catch {
       return null;
     }
   }
 
-  if (record?.status === "pending" && getPaymentConfig().configured) {
+  if (["pending", "unknown"].includes(record?.status) && getPaymentConfig().configured) {
     try {
-      return refreshPaymentStatus(id);
+      return await refreshPaymentStatus(id);
     } catch (error) {
       console.warn("[PAYMENTS] status refresh failed:", String(error?.message || error));
     }
@@ -727,6 +733,7 @@ export async function getPaymentStatus(orderNumber) {
 export async function handleFlexPayCallback(payload = {}) {
   const orderNumber = clean(payload.orderNumber || payload.order_number || payload.order || "", 120);
   if (!orderNumber) throw Object.assign(new Error("ORDER_NUMBER_REQUIRED"), { statusCode: 400 });
+  if (!(await getStoredPayment(orderNumber))) throw Object.assign(new Error("PAYMENT_NOT_FOUND"), { statusCode: 404 });
 
   console.log("[PAYMENTS] callback received", { orderNumber, code: payload.code });
 
@@ -737,7 +744,7 @@ export async function handleFlexPayCallback(payload = {}) {
   });
 
   try {
-    return refreshPaymentStatus(orderNumber);
+    return await refreshPaymentStatus(orderNumber);
   } catch (error) {
     console.warn("[PAYMENTS] callback verification failed:", String(error?.message || error));
     const current = await getStoredPayment(orderNumber);
@@ -758,6 +765,10 @@ function orderNumberFromRequest(req) {
 
 export async function verifyPaidPaymentForRequest(req, documentType) {
   const normalizedType = normalizeDocumentType(documentType);
+  let identity;
+  try { identity = paymentIdentity(req); }
+  catch (error) { return { ok: false, ...paymentErrorResponse(error) }; }
+  if (!normalizedType) return { ok: false, statusCode: 400, body: { error: "INVALID_DOCUMENT_TYPE" } };
   if (!isPaymentRequired()) return { ok: true, required: false, orderNumber: null, payment: null };
 
   const config = getPaymentConfig();
@@ -788,6 +799,10 @@ export async function verifyPaidPaymentForRequest(req, documentType) {
     };
   }
 
+  const stored = await getStoredPayment(orderNumber);
+  if (!stored || !paymentOwnerMatches(stored, identity)) {
+    return { ok: false, statusCode: 403, body: { ok: false, error: "PAYMENT_FORBIDDEN", details: "Ce paiement n'appartient pas a votre compte." } };
+  }
   const payment = await getPaymentStatus(orderNumber);
   const fullPayment = (await getStoredPayment(orderNumber)) || payment;
   if (!payment || !fullPayment) {
@@ -828,17 +843,6 @@ export async function verifyPaidPaymentForRequest(req, documentType) {
   }
 
   if (fullPayment.consumedAt) {
-    const recoveryEnabled = envBool("PAYMENT_ALLOW_RECOVERY_ON_MISSING_JOB", true);
-    const relatedJobExists = await consumedJobExists(fullPayment);
-    if (recoveryEnabled && fullPayment.status === "paid" && !relatedJobExists) {
-      console.warn("[PAYMENTS] consumed payment recovery allowed", {
-        orderNumber,
-        documentType: paymentType,
-        previousJobId: fullPayment.consumedByJobId || null,
-      });
-      return { ok: true, required: true, orderNumber, payment: publicPayment(fullPayment), recovery: true };
-    }
-
     return {
       ok: false,
       statusCode: 402,
@@ -860,23 +864,44 @@ export async function verifyPaidPaymentForRequest(req, documentType) {
     };
   }
 
+  const price = readPrice(normalizedType);
+  if (!price || !Number.isFinite(Number(fullPayment.amount)) || Number(fullPayment.amount) < price.amount || fullPayment.currency !== price.currency) {
+    return { ok: false, statusCode: 402, body: { ok: false, error: "PAYMENT_AMOUNT_MISMATCH", details: "Le montant ou la devise ne correspond pas au prix du document." } };
+  }
+  try {
+    if (await readPaymentClaim(orderNumber)) return { ok: false, statusCode: 402, body: { ok: false, error: "PAYMENT_ALREADY_USED" } };
+  } catch (error) { return { ok: false, ...paymentErrorResponse(error) }; }
   return { ok: true, required: true, orderNumber, payment: publicPayment(fullPayment) };
+}
+
+export async function claimPaymentForGeneration(req, documentType, jobId) {
+  const check = await verifyPaidPaymentForRequest(req, documentType);
+  if (!check.ok || !check.required) return check;
+  const identity = paymentIdentity(req);
+  const claim = { jobId, userKey: identity.userKey, documentType: normalizeDocumentType(documentType), createdAt: nowIso() };
+  try {
+    if (!(await reservePaymentClaim(check.orderNumber, claim))) {
+      return { ok: false, statusCode: 402, body: { ok: false, error: "PAYMENT_ALREADY_USED" } };
+    }
+    return { ...check, claim };
+  } catch (error) { return { ok: false, ...paymentErrorResponse(error) }; }
+}
+
+export async function cancelPaymentReservation(orderNumber, jobId) {
+  if (orderNumber) await releasePaymentClaim(orderNumber, jobId);
 }
 
 export async function consumePaymentForGeneration(orderNumber, { documentType, jobId } = {}) {
   if (!orderNumber || !isPaymentRequired()) return null;
-  const current = await getStoredPayment(orderNumber);
-  if (!current) return null;
-  const now = nowIso();
-  const previousJobId = clean(current.consumedByJobId, 120);
-  const replaceMissingJob = current.consumedAt && previousJobId && !(await consumedJobExists(current));
-  const next = await patchStoredPayment(orderNumber, {
-    status: current.status,
-    consumedAt: current.consumedAt || now,
-    consumedByJobId: replaceMissingJob ? clean(jobId, 120) : current.consumedByJobId || clean(jobId, 120),
-    consumedForDocumentType: normalizeDocumentType(documentType) || current.documentType,
+  const claim = await readPaymentClaim(orderNumber);
+  if (!claim || claim.jobId !== jobId || claim.documentType !== normalizeDocumentType(documentType)) {
+    throw Object.assign(new Error("PAYMENT_CLAIM_MISMATCH"), { statusCode: 402 });
+  }
+  return patchStoredPayment(orderNumber, {
+    consumedAt: claim.createdAt,
+    consumedByJobId: jobId,
+    consumedForDocumentType: normalizeDocumentType(documentType),
   });
-  return publicPayment(next);
 }
 
 export function paymentErrorResponse(error) {

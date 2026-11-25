@@ -10,6 +10,8 @@ import generateExcelAppRoute from './routes/generateExcelApp.js';
 import generateGrantsManagementRoute from './routes/generateGrantsManagement.js';
 import grantsRoute from './routes/grants.js';
 import paymentsRoute from './routes/payments.js';
+import legalDocumentRoute from './routes/generateLegalDocument.js';
+import { requirePaymentIdentity } from './core/paymentIdentity.js';
 import generatedDocumentsRoute from './routes/generatedDocuments.js';
 import businessPlanPackRoute from './routes/businessPlanPack.js';
 import { initGrantsDb } from './core/grantsDb.js';
@@ -70,7 +72,11 @@ const PORT = process.env.PORT || 5001;
 app.use(express.json({ limit: '10mb' }));
 app.use('/public', express.static(path.join(__dirname, 'public')));
 
+// Verify account identity before any generation or document-history access.
+app.use(['/generate-business-plan', '/generate-ngo-project', '/generate-academic', '/generate-memoire', '/generate-excel-app', '/generate-grants-management', '/generate-legal-document', '/documents'], requirePaymentIdentity);
+
 // Routes
+app.use('/generate-legal-document', legalDocumentRoute);
 app.use('/generate-pdf', generatePdfRoute);
 app.use('/generate-business-plan', generateBusinessPlanRoute);
 app.use('/generate-ngo-project', generateNgoProjectRoute);

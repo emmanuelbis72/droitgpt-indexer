@@ -1,7 +1,7 @@
 services:
   - type: web
     name: droitgpt-indexer
-    env: node
+    runtime: node
     plan: starter
     buildCommand: npm install --legacy-peer-deps
     startCommand: node query.js
@@ -38,7 +38,7 @@ services:
 
   - type: web
     name: droitgpt-pdf-api
-    env: node
+    runtime: node
     plan: starter
     buildCommand: npm install
     startCommand: node server.js
@@ -51,7 +51,7 @@ services:
 
   - type: web
     name: businessplan-v9yy
-    env: node
+    runtime: node
     plan: starter
     buildCommand: npm install
     startCommand: node server.js
@@ -120,7 +120,10 @@ services:
       - key: QDRANT_API_KEY
         sync: false
       - key: JWT_ACCESS_SECRET
-        sync: false
+        fromService:
+          name: droitgpt-indexer
+          type: web
+          envVarKey: JWT_ACCESS_SECRET
       - key: DOCUMENTS_SUPPORT_SECRET
         sync: false
       - key: QDRANT_GENERATED_DOCUMENTS_COLLECTION
@@ -133,8 +136,6 @@ services:
         sync: false
       - key: CRON_SECRET
         sync: false
-      - key: PAYMENT_ALLOW_RECOVERY_ON_MISSING_JOB
-        value: "true"
       - key: BP_JOB_TTL_MS
         value: "2592000000"
       - key: MEMOIRE_JOB_TTL_MS

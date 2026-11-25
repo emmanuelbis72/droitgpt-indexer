@@ -4,9 +4,9 @@ import fs from "node:fs";
 
 import { generateExcelApp } from "../core/excelOrchestrator.js";
 import { makeJobId, getJob } from "../core/jobStore.js";
-import { enqueueGenerationJob } from "../core/generationQueue.js";
+import { enqueuePaidGenerationJob } from "../core/paidGeneration.js";
 import { ensureJobAccess } from "../core/jobAccess.js";
-import { consumePaymentForGeneration, verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
+import { verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
 import { rememberGeneratedDocument } from "../core/generatedDocumentTracker.js";
 
 const router = express.Router();
@@ -30,7 +30,7 @@ router.post("/", async (req, res) => {
   try {
     const id = makeJobId();
     const title = ctx?.appName || "Progiciel Excel";
-    const queued = await enqueueGenerationJob({
+    const queued = await enqueuePaidGenerationJob({
       req,
       jobId: id,
       namespace: JOB_NAMESPACE,
@@ -52,10 +52,6 @@ router.post("/", async (req, res) => {
       return res.status(queued.statusCode || 429).json(queued.body);
     }
 
-    await consumePaymentForGeneration(paymentCheck.orderNumber, {
-      documentType: "excel_app",
-      jobId: id,
-    });
     await rememberGeneratedDocument(req, {
       jobId: id,
       documentType: "excel_app",

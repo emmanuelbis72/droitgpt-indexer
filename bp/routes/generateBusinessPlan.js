@@ -6,9 +6,9 @@ import path from "path";
 import { generateBusinessPlanPremium } from "../core/orchestrator.js";
 import { writeBusinessPlanPdfPremium } from "../core/pdfAssembler.js";
 import { makeJobId, getJob } from "../core/jobStore.js";
-import { enqueueGenerationJob } from "../core/generationQueue.js";
+import { enqueuePaidGenerationJob } from "../core/paidGeneration.js";
 import { ensureJobAccess } from "../core/jobAccess.js";
-import { consumePaymentForGeneration, verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
+import { verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
 import { rememberGeneratedDocument } from "../core/generatedDocumentTracker.js";
 import {
   buildNumericIllustrationHtml,
@@ -345,7 +345,7 @@ router.post("/premium", upload.single("file"), async (req, res) => {
     const resultFormat = normalizeResultFormat(output);
 
     const jobId = makeJobId();
-    const queued = await enqueueGenerationJob({
+    const queued = await enqueuePaidGenerationJob({
       req,
       jobId,
       namespace: JOB_NAMESPACE,
@@ -363,10 +363,6 @@ router.post("/premium", upload.single("file"), async (req, res) => {
       return res.status(queued.statusCode || 429).json(queued.body);
     }
 
-    await consumePaymentForGeneration(paymentCheck.orderNumber, {
-      documentType: "businessplan",
-      jobId,
-    });
     await rememberGeneratedDocument(req, {
       jobId,
       documentType: "businessplan",
@@ -508,7 +504,7 @@ router.post("/premium/rewrite", upload.single("file"), async (req, res) => {
 
     // 2) Génération orchestrée Premium via la queue partagée.
     const jobId = makeJobId();
-    const queued = await enqueueGenerationJob({
+    const queued = await enqueuePaidGenerationJob({
       req,
       jobId,
       namespace: JOB_NAMESPACE,
@@ -530,10 +526,6 @@ router.post("/premium/rewrite", upload.single("file"), async (req, res) => {
       return res.status(queued.statusCode || 429).json(queued.body);
     }
 
-    await consumePaymentForGeneration(paymentCheck.orderNumber, {
-      documentType: "businessplan",
-      jobId,
-    });
     await rememberGeneratedDocument(req, {
       jobId,
       documentType: "businessplan_rewrite",

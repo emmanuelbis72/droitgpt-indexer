@@ -6,9 +6,9 @@ import { writeLicenceMemoirePdf } from "../core/academicPdfAssembler.js";
 import { writeLicenceMemoireWord } from "../core/academicWordAssembler.js";
 import { extractMemoireDraftFile, extractOptionalMemoireDraft } from "../core/memoireDraftExtractor.js";
 import { makeJobId, getJob } from "../core/jobStore.js";
-import { enqueueGenerationJob } from "../core/generationQueue.js";
+import { enqueuePaidGenerationJob } from "../core/paidGeneration.js";
 import { ensureJobAccess } from "../core/jobAccess.js";
-import { consumePaymentForGeneration, verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
+import { claimPaymentForGeneration, consumePaymentForGeneration, verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
 import { rememberGeneratedDocument } from "../core/generatedDocumentTracker.js";
 
 const router = express.Router();
@@ -179,7 +179,7 @@ async function generateMemoire(req, res) {
 
     const jobId = makeJobId();
 
-    const queued = await enqueueGenerationJob({
+    const queued = await enqueuePaidGenerationJob({
       req,
       jobId,
       namespace: JOB_NAMESPACE,
@@ -201,10 +201,6 @@ async function generateMemoire(req, res) {
       return res.status(queued.statusCode || 429).json(queued.body);
     }
 
-    await consumePaymentForGeneration(paymentCheck.orderNumber, {
-      documentType: "memoire",
-      jobId,
-    });
     await rememberGeneratedDocument(req, {
       jobId,
       documentType: "memoire",
@@ -264,11 +260,10 @@ async function reviseMemoire(req, res) {
     }
 
     const reviseJobId = makeJobId();
-    await consumePaymentForGeneration(paymentCheck.orderNumber, {
-      documentType: "memoire",
-      jobId: reviseJobId,
-    });
+    const reservation = await claimPaymentForGeneration(req, "memoire", reviseJobId);
+    if (!reservation.ok) return res.status(reservation.statusCode).json(reservation.body);
 
+    await consumePaymentForGeneration(reservation.orderNumber, { documentType: "memoire", jobId: reviseJobId });
     const result = await reviseLicenceMemoireFromDraft({ lang, title, ctx, draftText });
 
     res.setHeader("Access-Control-Expose-Headers", "x-sources-used");

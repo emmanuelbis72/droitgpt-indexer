@@ -4,9 +4,9 @@ import { generateNgoProjectPremium } from "../core/ngoOrchestrator.js";
 import { writeNgoProjectPdfPremium } from "../core/ngoPdfAssembler.js";
 import { normalizeLang, safeStr } from "../core/sanitize.js";
 import { makeJobId, getJob } from "../core/jobStore.js";
-import { enqueueGenerationJob } from "../core/generationQueue.js";
+import { enqueuePaidGenerationJob } from "../core/paidGeneration.js";
 import { ensureJobAccess } from "../core/jobAccess.js";
-import { consumePaymentForGeneration, verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
+import { verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
 import { rememberGeneratedDocument } from "../core/generatedDocumentTracker.js";
 
 const router = express.Router();
@@ -153,7 +153,7 @@ router.post("/premium", async (req, res) => {
         : `${ctx.projectTitle} — Projet ONG (Premium)`;
 
     const id = makeJobId();
-    const queued = await enqueueGenerationJob({
+    const queued = await enqueuePaidGenerationJob({
       req,
       jobId: id,
       namespace: JOB_NAMESPACE,
@@ -176,10 +176,6 @@ router.post("/premium", async (req, res) => {
       return res.status(queued.statusCode || 429).json(queued.body);
     }
 
-    await consumePaymentForGeneration(paymentCheck.orderNumber, {
-      documentType: "ngo_project",
-      jobId: id,
-    });
     await rememberGeneratedDocument(req, {
       jobId: id,
       documentType: "ngo_project",
