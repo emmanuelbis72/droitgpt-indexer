@@ -19,6 +19,7 @@ Object.assign(process.env, {
   FLEXPAY_DISABLE_QDRANT_STORE: "true",
   QDRANT_URL: "",
   REDIS_URL: "",
+  MONGODB_URI: "", PAYMENT_MONGODB_URI: "",
   GENERATION_JOBS_DB_PATH: path.join(dataDir, "jobs.json"),
 });
 const { initiateMobileMoneyPayment, getPaymentStatus, paymentErrorResponse } =

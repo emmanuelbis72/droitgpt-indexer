@@ -4,6 +4,7 @@ import { paymentIdentity } from "./paymentIdentity.js";
 import { readPaymentClaim, reservePaymentClaim, releasePaymentClaim } from "./paymentClaims.js";
 import { getJob, putJob } from "./jobStore.js";
 import { normalizeQdrantBaseUrl, qdrantUrlErrorHint } from "./qdrantUrl.js";
+import { paymentCollections, paymentMongoConfigured } from "./paymentMongo.js";
 
 const PAYMENT_NAMESPACE = "payments";
 const DEFAULT_PAYMENT_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
@@ -147,9 +148,9 @@ function getCallbackUrl() {
 }
 
 function normalizeBearer(token) {
-  const value = String(token || "").trim();
+  const value = String(token || "").trim().replace(/^bearer\s*/i, "").replace(/\s+/g, "");
   if (!value) return "";
-  return value.toLowerCase().startsWith("bearer ") ? value : `Bearer ${value.replace(/^Bearer/i, "").trim()}`;
+  return `Bearer ${value}`;
 }
 
 function getToken() {
@@ -162,6 +163,37 @@ function getMobileUrl() {
 
 function getCheckBaseUrl() {
   return clean(process.env.FLEXPAY_CHECK_URL || "https://apicheck.flexpaie.com/api/rest/v1/check", 1000);
+}
+
+function getCardUrl() {
+  return clean(process.env.FLEXPAY_CARD_URL || "https://cardpayment.flexpay.cd/v1.1/pay", 1000);
+}
+
+function getCardReturnBase() {
+  const raw = process.env.FLEXPAY_CARD_RETURN_URL || "https://www.droitgpt.com/payments/return";
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return "";
+    return url.href;
+  } catch { return ""; }
+}
+
+function cardReturnUrl(documentType, reference, outcome) {
+  const url = new URL(getCardReturnBase());
+  url.searchParams.set("documentType", documentType);
+  url.searchParams.set("reference", reference);
+  url.searchParams.set("outcome", outcome);
+  return url.href;
+}
+
+function validateCheckoutUrl(raw) {
+  try {
+    const url = new URL(raw);
+    // FlexPaie can redirect to its bank's hosted checkout (3-D Secure).
+    // Never accept scripts, cleartext URLs, credentials, or URLs from the buyer.
+    if (url.protocol === "https:" && !url.username && !url.password && !url.hash) return url.href;
+  } catch { /* fail closed */ }
+  throw Object.assign(new Error("FLEXPAY_INVALID_CHECKOUT_URL"), { statusCode: 502 });
 }
 
 function buildCheckUrl(orderNumber) {
@@ -190,7 +222,7 @@ export function getPaymentConfig() {
   const callbackUrl = getCallbackUrl();
   const enabled = isFlexPayEnabled();
   const authConfigured = Boolean(process.env.JWT_ACCESS_SECRET || process.env.AUTH_JWT_SECRET);
-  const claimsConfigured = !(process.env.NODE_ENV === "production" || process.env.RENDER) || Boolean(process.env.REDIS_URL);
+  const claimsConfigured = !(process.env.NODE_ENV === "production" || process.env.RENDER) || Boolean(process.env.REDIS_URL) || paymentMongoConfigured();
   const configured = Boolean(enabled && token && merchant && getMobileUrl() && getCheckBaseUrl() && callbackUrl && authConfigured && claimsConfigured);
   const currency = getCurrency();
 
@@ -212,7 +244,7 @@ export function getPaymentConfig() {
     configured,
     requiresPayment: isPaymentRequired(),
     currency,
-    methods: { mobileMoney: true, card: false },
+    methods: { mobileMoney: configured, card: configured && envBool("FLEXPAY_CARD_ENABLED", false) && Boolean(getCardUrl() && getCardReturnBase()) },
     documents,
     missing: {
       token: !token,
@@ -274,6 +306,8 @@ function publicPayment(record) {
     amount: record.amount || null,
     currency: record.currency || null,
     provider: "flexpay",
+    method: record.method || "mobile_money",
+    checkoutUrl: ["pending", "unknown"].includes(record.status) && record.method === "card" && !record.consumedAt ? record.checkoutUrl || null : null,
     message: record.message || null,
     paidAt: record.paidAt || null,
     consumedAt: record.consumedAt || null,
@@ -301,7 +335,7 @@ export async function getOwnedPaymentStatus(req, orderNumber) {
   if (!record || !paymentOwnerMatches(record, identity)) {
     throw Object.assign(new Error("PAYMENT_NOT_FOUND"), { statusCode: 404 });
   }
-  const payment = await getPaymentStatus(orderNumber);
+  const payment = await getPaymentStatus(orderNumber, { refreshFailed: true });
   const claim = await readPaymentClaim(orderNumber);
   return claim && payment ? { ...payment, consumedAt: payment.consumedAt || claim.createdAt } : payment;
 }
@@ -311,7 +345,7 @@ async function flexFetchJson(url, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
+    const response = await fetch(url, { ...options, redirect: "error", signal: controller.signal });
     const text = await response.text().catch(() => "");
     let json = null;
     try {
@@ -500,6 +534,12 @@ async function getStoredPayment(orderNumber) {
   const id = clean(orderNumber, 120);
   if (!id) return null;
 
+  const mongo = await paymentCollections();
+  if (mongo) {
+    const row = await mongo.payments.findOne({ _id: id });
+    if (row) return row.record;
+  }
+
   if (isQdrantConfigured()) {
     try {
       const q = await qdrantGetPayment(id);
@@ -515,6 +555,12 @@ async function getStoredPayment(orderNumber) {
 
 async function savePayment(record) {
   const next = { ...record, updatedAt: nowIso() };
+  const mongo = await paymentCollections();
+  if (mongo) {
+    await mongo.payments.updateOne({ _id: next.orderNumber }, { $set: { record: next } }, { upsert: true });
+    PAYMENT_MEM.set(next.orderNumber, next);
+    return next;
+  }
   if (next.orderNumber) PAYMENT_MEM.set(next.orderNumber, next);
   if (isQdrantConfigured()) {
     try {
@@ -603,6 +649,7 @@ export async function initiateMobileMoneyPayment(input = {}) {
     amount: price.amount,
     currency: price.currency,
     provider: "flexpay",
+    method: "mobile_money",
     status: "pending",
     message: clean(provider?.message || "Transaction envoyee.", 500),
     createdAt: now,
@@ -613,9 +660,59 @@ export async function initiateMobileMoneyPayment(input = {}) {
   return publicPayment(record);
 }
 
+export async function initiateCardPayment(input = {}) {
+  assertFlexPayReady();
+  if (!getPaymentConfig().methods.card) throw Object.assign(new Error("FLEXPAY_CARD_NOT_CONFIGURED"), { statusCode: 503 });
+  await readPaymentClaim("__readiness__");
+  const documentType = normalizeDocumentType(input.documentType);
+  if (!documentType) throw Object.assign(new Error("INVALID_DOCUMENT_TYPE"), { statusCode: 400 });
+  const price = readPrice(documentType);
+  if (!price) throw Object.assign(new Error("PRICE_NOT_CONFIGURED"), { statusCode: 503 });
+  const reference = makeReference(documentType);
+  // FlexPaie Card v1.1: only the server supplies the merchant, amount and return URLs.
+  const provider = await flexFetchJson(getCardUrl(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({
+      authorization: getToken(),
+      merchant: getMerchant(),
+      reference,
+      amount: String(price.amount),
+      currency: price.currency,
+      description: `DroitGPT - ${DOCUMENTS[documentType].label}`,
+      callback_url: getCallbackUrl(),
+      approve_url: cardReturnUrl(documentType, reference, "approved"),
+      cancel_url: cardReturnUrl(documentType, reference, "cancelled"),
+      decline_url: cardReturnUrl(documentType, reference, "declined"),
+    }),
+  });
+  if (String(provider?.code ?? "") !== "0") {
+    throw Object.assign(new Error("FLEXPAY_CARD_INIT_FAILED"), {
+      statusCode: 502, details: "FlexPaie a refuse de creer la page de paiement par carte. Veuillez reessayer ou contacter le support.",
+    });
+  }
+  const orderNumber = clean(provider.orderNumber, 120);
+  if (!orderNumber) throw Object.assign(new Error("FLEXPAY_ORDER_NUMBER_MISSING"), { statusCode: 502 });
+  const checkoutUrl = validateCheckoutUrl(provider.url);
+  const record = await savePayment({
+    orderNumber, reference, documentType, amount: price.amount, currency: price.currency,
+    userId: clean(input.userId, 160), userKey: clean(input.userKey, 260), userEmail: clean(input.userEmail, 260).toLowerCase(),
+    provider: "flexpay", method: "card", status: "pending", checkoutUrl,
+    message: "Finalisez le paiement sur la page securisee FlexPaie.", createdAt: nowIso(),
+  });
+  return publicPayment(record);
+}
+
 async function findStoredPaymentRecords({ phone, documentType, limit = 1500 } = {}) {
   const normalizedType = normalizeDocumentType(documentType);
   const rows = [...PAYMENT_MEM.values()];
+  const mongo = await paymentCollections();
+  if (mongo) {
+    const filter = {};
+    if (phone) filter["record.phone"] = phone;
+    if (normalizedType) filter["record.documentType"] = normalizedType;
+    rows.push(...(await mongo.payments.find(filter).sort({ "record.updatedAt": -1 }).limit(limit).toArray()).map((row) => row.record));
+  }
   if (isQdrantConfigured()) {
     try {
       rows.push(...(await qdrantScrollPayments(Math.max(100, Math.min(5000, Number(limit) || 1500)))));
@@ -682,6 +779,9 @@ export async function refreshPaymentStatus(orderNumber) {
   });
 
   const tx = provider?.transaction || {};
+  if ((tx.orderNumber && String(tx.orderNumber) !== id) || (tx.reference && current?.reference && String(tx.reference) !== current.reference)) {
+    throw Object.assign(new Error("FLEXPAY_TRANSACTION_MISMATCH"), { statusCode: 502 });
+  }
   const reference = clean(tx.reference || provider.reference || current?.reference || "", 160);
   const documentType = current?.documentType || inferDocumentTypeFromReference(reference);
   const nextStatus = statusFromProviderPayload(provider);
@@ -705,7 +805,7 @@ export async function refreshPaymentStatus(orderNumber) {
   return publicPayment(record);
 }
 
-export async function getPaymentStatus(orderNumber) {
+export async function getPaymentStatus(orderNumber, { refreshFailed = false } = {}) {
   const id = clean(orderNumber, 120);
   if (!id) throw Object.assign(new Error("ORDER_NUMBER_REQUIRED"), { statusCode: 400 });
 
@@ -718,7 +818,7 @@ export async function getPaymentStatus(orderNumber) {
     }
   }
 
-  if (["pending", "unknown"].includes(record?.status) && getPaymentConfig().configured) {
+  if ((["pending", "unknown"].includes(record?.status) || (refreshFailed && record?.status === "failed")) && getPaymentConfig().configured) {
     try {
       return await refreshPaymentStatus(id);
     } catch (error) {
@@ -793,7 +893,7 @@ export async function verifyPaidPaymentForRequest(req, documentType) {
       body: {
         ok: false,
         error: "PAYMENT_REQUIRED",
-        details: "Paiement Mobile Money requis avant la generation.",
+        details: "Paiement requis avant la generation.",
         documentType: normalizedType,
       },
     };

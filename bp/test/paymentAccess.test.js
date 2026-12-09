@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), "droitgpt-access-test-"));
 Object.assign(process.env, {
   NODE_ENV: "test", RENDER: "", REDIS_URL: "", QDRANT_URL: "",
+  MONGODB_URI: "", PAYMENT_MONGODB_URI: "",
   JWT_ACCESS_SECRET: "local-test-secret-only", OPENAI_API_KEY: "fake-test-key",
   FLEXPAY_ENABLED: "true", FLEXPAY_PAYMENT_REQUIRED: "true",
   FLEXPAY_TOKEN: "fake-test-token", FLEXPAY_MERCHANT: "fake-test-merchant",

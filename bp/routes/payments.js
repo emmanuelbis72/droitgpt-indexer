@@ -5,22 +5,29 @@ import {
   getOwnedPaymentStatus,
   handleFlexPayCallback,
   initiateMobileMoneyPayment,
+  initiateCardPayment,
   paymentErrorResponse,
   recoverPaymentByPhone,
 } from "../core/flexpayPayments.js";
 
 import { paymentIdentity, requirePaymentIdentity } from "../core/paymentIdentity.js";
+import { readPaymentClaim } from "../core/paymentClaims.js";
 
 const router = express.Router();
-router.use(["/mobile-money", "/recover", "/status"], requirePaymentIdentity);
+router.use(["/mobile-money", "/card", "/recover", "/status"], requirePaymentIdentity);
 
-router.get("/health", (_req, res) => {
+router.get("/health", async (_req, res) => {
   const config = getPaymentConfig();
+  let storageReady = false;
+  if (config.configured) {
+    try { await readPaymentClaim("__readiness__"); storageReady = true; } catch { /* no secret details */ }
+  }
   return res.json({
     ok: true,
     module: "payments",
     provider: "flexpay",
     configured: config.configured,
+    storageReady,
     requiresPayment: config.requiresPayment,
   });
 });
@@ -80,6 +87,17 @@ router.post("/recover", async (req, res) => {
     return res.json({ ok: true, payment });
   } catch (error) {
     console.error("[PAYMENTS] recovery failed", String(error?.message || error));
+    const out = paymentErrorResponse(error);
+    return res.status(out.statusCode).json(out.body);
+  }
+});
+
+router.post("/card", async (req, res) => {
+  try {
+    const payment = await initiateCardPayment({ documentType: req.body?.documentType, ...paymentIdentity(req) });
+    return res.status(202).json({ ok: true, payment });
+  } catch (error) {
+    console.error("[PAYMENTS] card init failed", String(error?.message || error));
     const out = paymentErrorResponse(error);
     return res.status(out.statusCode).json(out.body);
   }
