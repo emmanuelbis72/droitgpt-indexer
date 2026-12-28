@@ -1,4 +1,5 @@
 import { createDeepSeekClient } from "./deepseekClient.js";
+import { measureCall } from "./aiUsage.js";
 import { excelSystemPrompt, excelBlueprintPrompt } from "./excelPrompts.js";
 import { buildExcelFromBlueprint } from "./excelAssembler.js";
 import { getExcelTemplateBlueprint } from "./excelTemplates.js";
@@ -40,6 +41,12 @@ export function normalizeBrief(input = {}) {
     ctx: {
       prompt,
       currency,
+      rows: [250, 500, 1000].includes(Number(ctx.rows)) ? Number(ctx.rows) : 500,
+      protect: ctx.protect !== false,
+      year:
+        Number.isInteger(ctx.year) && ctx.year >= 1901 && ctx.year <= 9998
+          ? ctx.year
+          : new Date().getUTCFullYear(),
       appName: String(ctx.appName || "")
         .trim()
         .replace(/[\u0000-\u001F]/g, " ")
@@ -56,9 +63,13 @@ export function validateDesign(raw, { lang, ctx }) {
     const name = label(t.name, 26)
       .replace(/[\\/?*[\]:'!]/g, " ")
       .trim();
-    check(name && !/^(history|guide|listes|lists|dashboard|tableau de bord)$/i.test(name), "Reserved sheet name");
+    check(
+      name && !/^(history|guide|listes|lists|dashboard|tableau de bord|fiche|record|monthly|mensuel)$/i.test(name),
+      "Reserved sheet name",
+    );
     const fields = array(t.fields, 3, 16, "fields").map((f, fi) => {
       const out = { id: id(f.id), label: label(f.label, 48), type: f.type };
+      check(!/^(contrôle ligne|row check)$/i.test(out.label), "Reserved field label");
       check(!f.formula, "Use only op and args, never formulas");
       check(["text", "date", "money", "number", "percent", "list"].includes(out.type), "Invalid field type");
       if (f.type === "list") {
@@ -161,7 +172,14 @@ export function validateDesign(raw, { lang, ctx }) {
   );
   return {
     version: 3,
-    app: { lang, currency: ctx.currency, name: label(ctx.appName || raw.title, 80) },
+    app: {
+      lang,
+      currency: ctx.currency,
+      name: label(ctx.appName || raw.title, 80),
+      rows: ctx.rows,
+      protect: ctx.protect,
+      year: ctx.year,
+    },
     purpose: label(raw.purpose, 240),
     tables,
     metrics,
@@ -176,16 +194,18 @@ export async function designExcelApp(input) {
     { role: "user", content: excelBlueprintPrompt(brief) },
   ];
   for (let attempt = 0; attempt < 2; attempt++) {
-    const reply = await createDeepSeekClient().chat.completions.create(
-      {
-        model: process.env.EXCEL_MODEL || "deepseek-flash",
-        messages,
-        thinking: { type: "disabled" },
-        response_format: { type: "json_object" },
-        temperature: 0.15,
-        max_tokens: 5500,
-      },
-      { timeout: 75000, maxRetries: 0 },
+    const reply = await measureCall(() =>
+      createDeepSeekClient().chat.completions.create(
+        {
+          model: process.env.EXCEL_MODEL || "deepseek-flash",
+          messages,
+          thinking: { type: "disabled" },
+          response_format: { type: "json_object" },
+          temperature: 0.15,
+          max_tokens: 5500,
+        },
+        { timeout: 75000, maxRetries: 0 },
+      ),
     );
     const content = reply.choices[0]?.message?.content || "";
     try {

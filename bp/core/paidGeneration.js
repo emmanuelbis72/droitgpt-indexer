@@ -1,4 +1,5 @@
 import { enqueueGenerationJob } from "./generationQueue.js";
+import { paymentInfo } from "./aiUsage.js";
 import { claimPaymentForGeneration, cancelPaymentReservation, consumePaymentForGeneration } from "./flexpayPayments.js";
 
 export async function enqueuePaidGenerationJob(options) {
@@ -9,7 +10,7 @@ export async function enqueuePaidGenerationJob(options) {
   // Exceptions may occur after dispatch: retain the reservation rather than risk a second generation.
   const queued = await enqueueGenerationJob({
     ...options,
-    meta: { ...options.meta, paymentOrderNumber: check.orderNumber, paymentUserKey: check.claim?.userKey },
+    meta: { ...options.meta, ...paymentInfo(check), paymentOrderNumber: check.orderNumber, paymentUserKey: check.claim?.userKey },
   });
   if (!queued.accepted) {
     await cancelPaymentReservation(check.orderNumber, options.jobId);

@@ -16,7 +16,7 @@ export function paymentIdentity(req) {
     if (header.alg !== "HS256" || received.length !== signature.length || !crypto.timingSafeEqual(signature, received) ||
         typeof payload.sub !== "string" || !payload.sub.trim() || !Number.isFinite(payload.exp) || payload.exp <= now ||
         (payload.nbf != null && (!Number.isFinite(payload.nbf) || payload.nbf > now))) throw new Error();
-    return { userKey: `user:${payload.sub}`, userId: payload.sub, userEmail: String(payload.email || "").toLowerCase() };
+    return { userKey: `user:${payload.sub}`, userId: payload.sub, userEmail: String(payload.email || "").toLowerCase(), role:payload.role==="admin"?"admin":"user" };
   } catch {
     throw Object.assign(new Error("INVALID_TOKEN"), { statusCode: 401, details: "Session invalide ou expiree." });
   }

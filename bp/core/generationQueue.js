@@ -5,6 +5,15 @@
 import crypto from "node:crypto";
 import { getJob, nowMs, patchJob, putJob } from "./jobStore.js";
 import { runGenerationProcessor } from "./generationProcessors.js";
+import { trackDocument } from "./aiUsage.js";
+
+function measuredGeneration(current, payload, work) {
+  return trackDocument({
+    jobId: current.id, service: current.processor, revenue: current.revenue,
+    previewId: current.excelPreviewId,
+    mode: current.documentType === "businessplan_rewrite" ? "revision" : payload?.lite ? "lite" : "standard"
+  }, work);
+}
 
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_MAX_PENDING = 100;
@@ -230,20 +239,21 @@ async function processBullJob(job) {
       { ttlMs, namespace }
     );
 
-    const result = await runGenerationProcessor(data.processor, data.payload || {});
-    await patchJob(
-      jobId,
-      {
-        status: "done",
-        result,
-        doneAt: nowMs(),
-        updatedAt: nowMs(),
-        error: null,
-        bullJobId: job.id,
-      },
-      { ttlMs, namespace }
-    );
-
+    await measuredGeneration(current, data.payload, async () => {
+      const result = await runGenerationProcessor(data.processor, data.payload || {});
+      await patchJob(
+        jobId,
+        {
+          status: "done",
+          result,
+          doneAt: nowMs(),
+          updatedAt: nowMs(),
+          error: null,
+          bullJobId: job.id,
+        },
+        { ttlMs, namespace }
+      );
+    });
     await releaseBullUserLock(userKey, jobId);
     return { ok: true, jobId, namespace };
   } catch (e) {
@@ -365,22 +375,23 @@ async function runQueuedJob(item) {
       { ttlMs: item.ttlMs, namespace: item.namespace }
     );
 
-    const result = item.processor
-      ? await runGenerationProcessor(item.processor, item.payload || {})
-      : await item.task();
+    const doneJob = await measuredGeneration(current, item.payload, async () => {
+      const result = item.processor
+        ? await runGenerationProcessor(item.processor, item.payload || {})
+        : await item.task();
 
-    const doneJob = await patchJob(
-      item.jobId,
-      {
-        status: "done",
-        result,
-        doneAt: nowMs(),
-        updatedAt: nowMs(),
-        error: null,
-      },
-      { ttlMs: item.ttlMs, namespace: item.namespace }
-    );
-
+      return patchJob(
+        item.jobId,
+        {
+          status: "done",
+          result,
+          doneAt: nowMs(),
+          updatedAt: nowMs(),
+          error: null,
+        },
+        { ttlMs: item.ttlMs, namespace: item.namespace }
+      );
+    });
     item.completion.resolve(doneJob);
   } catch (e) {
     const err = String(e?.message || e);

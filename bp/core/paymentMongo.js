@@ -20,7 +20,7 @@ export async function paymentCollections() {
       try {
         await client.connect();
         const db = client.db(process.env.PAYMENT_MONGODB_DATABASE || undefined);
-        return { client, payments: db.collection("droitgpt_payment_records"), claims: db.collection("droitgpt_payment_claims") };
+        return { client, payments: db.collection("droitgpt_payment_records"), claims: db.collection("droitgpt_payment_claims"), usage: db.collection("droitgpt_ai_usage") };
       } catch (error) {
         await client.close().catch(() => {});
         throw error;

@@ -7,6 +7,7 @@ import { columnProfile, professionProfile } from "../core/excelProfiles.js";
 import { makeJobId, getJob, putJob } from "../core/jobStore.js";
 import { resolveGenerationUserKey } from "../core/generationQueue.js";
 import { enqueuePaidGenerationJob } from "../core/paidGeneration.js";
+import { trackDocument } from "../core/aiUsage.js";
 import { ensureJobAccess } from "../core/jobAccess.js";
 import { verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
 import { rememberGeneratedDocument } from "../core/generatedDocumentTracker.js";
@@ -31,6 +32,7 @@ router.post("/preview", async (req, res) => {
   pending.add(userKey);
   try {
     const brief = normalizeBrief(req.body);
+    const id=makeJobId();
     attempts.set(userKey, { ...quota, count: quota.count + 1 });
     let design,
       source = "ai";
@@ -50,7 +52,7 @@ router.post("/preview", async (req, res) => {
     }
     if (!design) {
       try {
-        design = await designExcelApp(brief);
+        design = await trackDocument({jobId:id,service:"excel_app",preview:true,mode:"preview"},()=>designExcelApp(brief));
       } catch (error) {
         if (error.message === "UNSUPPORTED_BRIEF")
           return res
@@ -72,8 +74,7 @@ router.post("/preview", async (req, res) => {
         source = "profile";
       }
     }
-    const id = makeJobId(),
-      expiresAt = Date.now() + DAY;
+    const expiresAt = Date.now() + DAY;
     await putJob({ id, userKey, design, expiresAt }, { namespace: PREVIEWS, ttlMs: DAY });
     res.set("Cache-Control", "no-store").json({ previewId: id, design, source, expiresAt });
   } catch (error) {
@@ -140,7 +141,7 @@ router.post("/", async (req, res) => {
       jobId: id,
       namespace: JOB_NAMESPACE,
       ttlMs: JOB_TTL_MS,
-      meta: { documentType: "excel_app" },
+      meta: { documentType: "excel_app", excelPreviewId: body.previewId || null },
       processor: "excel_app",
       payload: { lang, ctx },
     });

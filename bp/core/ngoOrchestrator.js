@@ -279,6 +279,7 @@ IMPORTANT: Return STRICT JSON ONLY.
         temperature: Math.min(0.2, temperature),
         max_tokens,
       });
+      if (safeJsonParse(extractJsonBlock(last))) return last;
     } catch (e) {
       const msg = String(e?.message || e);
       console.error("[NGO] deepseekChat failed (json strict)", { key, attempt, msg, stack: e?.stack });

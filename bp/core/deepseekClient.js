@@ -8,6 +8,7 @@
 //   (prevents job failures without changing normal generation quality)
 
 import OpenAI from "openai";
+import { measureCall } from "./aiUsage.js";
 
 let _client = null;
 
@@ -92,7 +93,7 @@ async function deepseekFetchFallback({ model, messages, temperature, max_tokens,
       throw new Error("DeepSeek fallback: non-JSON body");
     }
 
-    return json?.choices?.[0]?.message?.content || "";
+    return json;
   }, timeoutMs);
 }
 
@@ -114,17 +115,16 @@ export async function deepseekChat({ messages, temperature, max_tokens }) {
     try {
       const client = createDeepSeekClient();
 
-      const resp = await withTimeout(
+      const resp = await measureCall(()=>withTimeout(
         (signal) =>
           client.chat.completions.create({
             model,
             messages,
             temperature: temp,
             max_tokens: maxT,
-            signal,
-          }),
+          }, {signal, maxRetries:0}),
         timeoutMs
-      );
+      ));
 
       const content = resp?.choices?.[0]?.message?.content || "";
       if (!content) {
@@ -146,7 +146,7 @@ export async function deepseekChat({ messages, temperature, max_tokens }) {
       });
 
       // Timeout (AbortError) – retry only if enabled
-      if (e?.name === "AbortError") {
+      if (e?.name === "AbortError" || e?.name === "APIUserAbortError") {
         if (retryOnTimeout && attempt < maxAttempts) {
           await sleep(400 * attempt);
           continue;
@@ -165,14 +165,14 @@ export async function deepseekChat({ messages, temperature, max_tokens }) {
 
         if (enableFallback) {
           try {
-            const out = await deepseekFetchFallback({
+            const out = await measureCall(()=>deepseekFetchFallback({
               model,
               messages,
               temperature: temp,
               max_tokens: maxT,
               timeoutMs,
-            });
-            return out || "";
+            }));
+            return out?.choices?.[0]?.message?.content || "";
           } catch (fallbackErr) {
             // If fallback fails, we keep retrying if possible, otherwise throw the fallback error.
             lastErr = fallbackErr;

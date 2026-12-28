@@ -7,6 +7,7 @@ import { writeLicenceMemoireWord } from "../core/academicWordAssembler.js";
 import { extractMemoireDraftFile, extractOptionalMemoireDraft } from "../core/memoireDraftExtractor.js";
 import { makeJobId, getJob } from "../core/jobStore.js";
 import { enqueuePaidGenerationJob } from "../core/paidGeneration.js";
+import { trackDocument, paymentInfo } from "../core/aiUsage.js";
 import { ensureJobAccess } from "../core/jobAccess.js";
 import { claimPaymentForGeneration, consumePaymentForGeneration, verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
 import { rememberGeneratedDocument } from "../core/generatedDocumentTracker.js";
@@ -264,7 +265,8 @@ async function reviseMemoire(req, res) {
     if (!reservation.ok) return res.status(reservation.statusCode).json(reservation.body);
 
     await consumePaymentForGeneration(reservation.orderNumber, { documentType: "memoire", jobId: reviseJobId });
-    const result = await reviseLicenceMemoireFromDraft({ lang, title, ctx, draftText });
+    const result = await trackDocument({jobId:reviseJobId, service:"memoire", mode:"revision", ...paymentInfo(reservation)},
+      ()=>reviseLicenceMemoireFromDraft({ lang, title, ctx, draftText }));
 
     res.setHeader("Access-Control-Expose-Headers", "x-sources-used");
     res.setHeader("x-sources-used", JSON.stringify([]));

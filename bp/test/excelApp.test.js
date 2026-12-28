@@ -109,6 +109,32 @@ test("FR and EN professional profiles compile with chart, valid range names and 
     }
 });
 
+test("workstation: linked payments, validation, printable record, editable year and row limits", async () => {
+  const req = normalizeBrief({ ctx: { prompt: "École : frais scolaires et versements", year: 2027, rows: 250 } });
+  const design = validateDesign(professionProfile(req), req);
+  const { xlsxBuffer } = await generateExcelApp({ ctx: { design } });
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(xlsxBuffer);
+  const registry = wb.getWorksheet("Élèves"),
+    payments = wb.getWorksheet("Paiements");
+  assert.equal(registry.getCell("A6").protection.locked, false);
+  assert.equal(registry.sheetProtection.sheet, true);
+  assert.match(registry.getCell("E255").formula, /255/);
+  assert.equal(registry.getCell("E256").formula, undefined);
+  assert.match(payments.getCell("G6").formula, /Référence à vérifier/);
+  assert.equal(payments.getCell("B6").dataValidation.formulae[0], "Linked_1");
+  const archive = await JSZip.loadAsync(xlsxBuffer);
+  assert.match(await archive.file("xl/charts/chart2.xml").async("string"), /<c:lineChart>/);
+  assert.match(registry.getCell("H6").formula, /Code en double/);
+  const record = wb.getWorksheet("Fiche"),
+    monthly = wb.getWorksheet("Mensuel");
+  assert.equal(record.getCell("I3").dataValidation.formulae[1], 255);
+  assert.match(record.getCell("D5").formula, /INDEX/);
+  assert.equal(monthly.getCell("C2").value, 2027);
+  assert.match(monthly.getCell("D6").formula, /SUMIFS/);
+  assert.ok(wb.getWorksheet("Guide").rowCount > 22);
+});
+
 function auth(sub) {
   const base = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const msg = base({ alg: "HS256" }) + "." + base({ sub, exp: Math.floor(Date.now() / 1000) + 900 });
