@@ -2,8 +2,10 @@
 import express from "express";
 import fs from "node:fs";
 
-import { generateExcelApp } from "../core/excelOrchestrator.js";
-import { makeJobId, getJob } from "../core/jobStore.js";
+import { designExcelApp, excelName, normalizeBrief, validateDesign } from "../core/excelOrchestrator.js";
+import { columnProfile, professionProfile } from "../core/excelProfiles.js";
+import { makeJobId, getJob, putJob } from "../core/jobStore.js";
+import { resolveGenerationUserKey } from "../core/generationQueue.js";
 import { enqueuePaidGenerationJob } from "../core/paidGeneration.js";
 import { ensureJobAccess } from "../core/jobAccess.js";
 import { verifyPaidPaymentForRequest } from "../core/flexpayPayments.js";
@@ -13,21 +15,124 @@ const router = express.Router();
 
 const JOB_TTL_MS = Number(process.env.EXCEL_JOB_TTL_MS || 1000 * 60 * 60 * 24 * 30); // 30 days
 const JOB_NAMESPACE = "excel";
+const PREVIEWS = "excel-preview";
+const DAY = 86400000;
+const attempts = new Map();
+const pending = new Set();
+
+router.post("/preview", async (req, res) => {
+  const userKey = resolveGenerationUserKey(req);
+  const now = Date.now();
+  for (const [key, entry] of attempts) if (entry.until <= now) attempts.delete(key);
+  const quota = attempts.get(userKey) || { count: 0, until: now + 3600000 };
+  if (pending.has(userKey) || quota.count >= 10 || pending.size >= 6) {
+    return res.status(429).json({ details: "Trop de demandes de conception. Réessayez plus tard." });
+  }
+  pending.add(userKey);
+  try {
+    const brief = normalizeBrief(req.body);
+    attempts.set(userKey, { ...quota, count: quota.count + 1 });
+    let design,
+      source = "ai";
+    try {
+      const columns = columnProfile(brief);
+      if (columns) {
+        design = validateDesign(columns, brief);
+        source = "columns";
+      }
+    } catch {
+      return res
+        .status(422)
+        .json({
+          details:
+            "Colonnes invalides. Indiquez 3 à 15 champs distincts séparés par des virgules, puis un calcul entre deux champs précédents, par exemple Total = Quantité * Prix.",
+        });
+    }
+    if (!design) {
+      try {
+        design = await designExcelApp(brief);
+      } catch (error) {
+        if (error.message === "UNSUPPORTED_BRIEF")
+          return res
+            .status(422)
+            .json({ details: "Décrivez un besoin de gestion réalisable dans un fichier Excel." });
+        console.warn(
+          "[EXCEL] design unavailable",
+          error.status || (error.message === "INVALID_DESIGN" ? "invalid" : "unavailable"),
+        );
+        const candidate = professionProfile(brief);
+        if (!candidate)
+          return res
+            .status(503)
+            .json({
+              details:
+                "Conception sur mesure indisponible. Aucun modèle adapté trouvé. Réessayez plus tard, sans payer.",
+            });
+        design = validateDesign(candidate, brief);
+        source = "profile";
+      }
+    }
+    const id = makeJobId(),
+      expiresAt = Date.now() + DAY;
+    await putJob({ id, userKey, design, expiresAt }, { namespace: PREVIEWS, ttlMs: DAY });
+    res.set("Cache-Control", "no-store").json({ previewId: id, design, source, expiresAt });
+  } catch (error) {
+    if (error.message === "INVALID_BRIEF")
+      return res
+        .status(400)
+        .json({ details: "Décrivez votre besoin en 20 à 3 000 caractères et sélectionnez une devise." });
+    res.status(503).json({ details: "Impossible de préparer le classeur. Réessayez avant de payer." });
+  } finally {
+    pending.delete(userKey);
+  }
+});
 
 // POST /generate-excel-app?async=1
 router.post("/", async (req, res) => {
   const asyncMode = String(req.query.async || "") === "1";
 
   const body = req.body || {};
-  const lang = body.lang || "fr";
-  const ctx = body.ctx || {};
-
-  const paymentCheck = await verifyPaidPaymentForRequest(req, "excel_app");
-  if (!paymentCheck.ok) {
-    return res.status(paymentCheck.statusCode || 402).json(paymentCheck.body);
-  }
-
   try {
+    const paymentCheck = await verifyPaidPaymentForRequest(req, "excel_app");
+    if (!paymentCheck.ok) return res.status(paymentCheck.statusCode || 402).json(paymentCheck.body);
+    let lang = body.lang === "en" ? "en" : "fr";
+    let ctx;
+    if (body.previewId) {
+      const preview =
+        typeof body.previewId === "string" && /^[a-f0-9-]{36}$/.test(body.previewId)
+          ? await getJob(body.previewId, { namespace: PREVIEWS })
+          : null;
+      if (
+        !preview?.design ||
+        preview.expiresAt <= Date.now() ||
+        preview.userKey !== resolveGenerationUserKey(req)
+      ) {
+        return res
+          .status(410)
+          .json({ error: "PREVIEW_EXPIRED", details: "Refaites l’aperçu. Votre paiement n’a pas été utilisé." });
+      }
+      lang = preview.design.app.lang;
+      ctx = { design: preview.design, appName: preview.design.app.name };
+    } else if (
+      body.ctx?.type &&
+      !body.ctx.notes &&
+      !body.ctx.prompt &&
+      [
+        "cash_management",
+        "school_management",
+        "stock_sales",
+        "project_budget",
+        "inventory_sales",
+        "ngo_budget_me",
+        "hr_payroll",
+      ].includes(body.ctx.type)
+    ) {
+      ctx = { type: body.ctx.type, appName: String(body.ctx.appName || "").slice(0, 80) };
+    } else {
+      return res
+        .status(422)
+        .json({ details: "Actualisez la page et validez un aperçu avant de générer. Aucun paiement utilisé." });
+    }
     const id = makeJobId();
     const title = ctx?.appName || "Progiciel Excel";
     const queued = await enqueuePaidGenerationJob({
@@ -38,14 +143,6 @@ router.post("/", async (req, res) => {
       meta: { documentType: "excel_app" },
       processor: "excel_app",
       payload: { lang, ctx },
-      task: async () => {
-        const out = await generateExcelApp({ lang, ctx });
-        return {
-          fileNameBase: out.fileNameBase,
-          blueprint: out.blueprint,
-          xlsxBase64: out.xlsxBuffer.toString("base64"),
-        };
-      },
     });
 
     if (!queued.accepted) {
@@ -57,9 +154,9 @@ router.post("/", async (req, res) => {
       documentType: "excel_app",
       label: "Progiciel Excel",
       title,
-      fileName: "progiciel-excel.xlsx",
+      fileName: excelName(title) + ".xlsx",
       paymentOrderNumber: paymentCheck.orderNumber,
-      regenerationBody: { lang, ctx },
+      regenerationBody: body.previewId ? { previewId: body.previewId } : { lang, ctx },
       regeneratePath: "/generate-excel-app?async=1",
       statusPath: `/generate-excel-app/jobs/${id}`,
       resultPath: `/generate-excel-app/jobs/${id}/result`,
@@ -72,8 +169,13 @@ router.post("/", async (req, res) => {
     const doneJob = await queued.completion;
     return writeExcelJobResult(res, doneJob);
   } catch (e) {
-    console.error("[EXCEL] generation failed", { msg: String(e?.message || e), stack: e?.stack });
-    return res.status(500).json({ error: "EXCEL_GENERATION_FAILED", message: String(e?.message || e) });
+    console.error("[EXCEL] generation failed", e.name);
+    return res
+      .status(500)
+      .json({
+        error: "EXCEL_GENERATION_FAILED",
+        details: "Impossible de confirmer le lancement. Consultez Mes documents avant de réessayer.",
+      });
   }
 });
 
@@ -87,7 +189,9 @@ router.get("/jobs/:id", (req, res) => {
       return res.json({
         jobId: id,
         status: job.status,
-        error: job.error || null,
+        error:
+          job.status === "error" ? "La création du classeur a échoué. Contactez le support sans repayer." : null,
+        doneAt: job.doneAt || null,
         createdAt: job.createdAt,
         updatedAt: job.updatedAt,
       });
@@ -114,16 +218,19 @@ function writeExcelJobResult(res, job) {
   }
 
   const fp = job.result.filePath;
-  const buffer = fp && fs.existsSync(fp) ? fs.readFileSync(fp) : job.result.xlsxBase64 ? Buffer.from(job.result.xlsxBase64, "base64") : null;
+  const buffer =
+    fp && fs.existsSync(fp)
+      ? fs.readFileSync(fp)
+      : job.result.xlsxBase64
+        ? Buffer.from(job.result.xlsxBase64, "base64")
+        : null;
   if (!buffer) {
     return res.status(410).json({ error: "RESULT_EXPIRED" });
   }
 
   const fileName = `${job.result.fileNameBase || "excel-app"}.xlsx`;
-  res.setHeader(
-    "Content-Type",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-  );
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
   res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
   return res.status(200).send(buffer);
 }

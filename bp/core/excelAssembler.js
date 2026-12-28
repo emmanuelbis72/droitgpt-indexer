@@ -51,7 +51,6 @@ function writeListsSheet(ws, lists) {
 }
 
 function defineNamedRanges(workbook, listsSheet, lists) {
-  // ExcelJS: workbook.definedNames.add(name, range)
   // Range must be like '03_LISTES'!$A$4:$A$20
   let col = 1;
   Object.entries(lists || {}).forEach(([name, values]) => {
@@ -59,7 +58,7 @@ function defineNamedRanges(workbook, listsSheet, lists) {
     const colLetter = listsSheet.getColumn(col).letter;
     const range = `'${listsSheet.name}'!$${colLetter}$4:$${colLetter}$${3 + count}`;
     try {
-      workbook.definedNames.add(name, range);
+      workbook.definedNames.add(range, name);
     } catch {
       // ignore duplicate
     }
@@ -75,7 +74,7 @@ function writeDataTable(ws, table, lang) {
   const columns = table?.columns || [];
   const headerRowIdx = 4;
   const headerRow = ws.getRow(headerRowIdx);
-  headerRow.values = [null, ...columns.map((c) => c.label || c.key)];
+  headerRow.values = columns.map((c) => c.label || c.key);
   setHeaderRowStyle(headerRow);
   headerRow.height = 18;
   ws.views = [{ state: "frozen", ySplit: headerRowIdx }];
@@ -179,7 +178,7 @@ function writeDashboard(ws, blueprint) {
   kpis.forEach((k) => {
     ws.getCell(r, 1).value = k.label;
     ws.getCell(r, 1).font = { bold: true };
-    ws.getCell(r, 2).value = { formula: k.formula, result: 0 };
+    ws.getCell(r, 2).value = { formula: k.formula.replace(/^=/, ""), result: 0 };
     ws.getCell(r, 2).numFmt = "#,##0.00";
     r += 1;
   });
@@ -241,7 +240,7 @@ export async function buildExcelFromBlueprint(blueprint) {
         const headerRow = 4;
         const firstDataRow = headerRow + 1;
         const dateCell = ws.getCell(firstDataRow, dateIdx + 1).address;
-        ws.getCell(firstDataRow, monthIdx + 1).value = { formula: `=TEXT(${dateCell},"mm")`, result: "" };
+        ws.getCell(firstDataRow, monthIdx + 1).value = { formula: `TEXT(${dateCell},"mm")`, result: "" };
       }
     }
 
