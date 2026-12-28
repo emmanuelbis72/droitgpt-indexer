@@ -68,7 +68,7 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function normalizeDocumentType(value) {
+export function normalizeDocumentType(value) {
   const raw = String(value || "").trim().toLowerCase();
   const aliases = {
     bp: "businessplan",
@@ -117,10 +117,13 @@ function readPrice(documentType) {
     if (Number.isFinite(amount) && amount > 0) return { amount, currency, envKey: key };
   }
 
+  if (currency === "USD" && documentType === "businessplan_pack") {
+    return { amount: 20, currency, envKey: "PAYMENT_PRICE_BUSINESSPLAN_PACK_USD" };
+  }
   const defaultRaw =
     process.env[`PAYMENT_DEFAULT_PRICE_${currency}`] ||
     process.env.PAYMENT_DEFAULT_PRICE ||
-    (currency === "USD" ? (documentType === "businessplan_pack" ? "20" : "3") : "");
+    (currency === "USD" ? "5" : "");
   const defaultAmount = Number(String(defaultRaw).replace(/,/g, "."));
   if (Number.isFinite(defaultAmount) && defaultAmount > 0) {
     return { amount: defaultAmount, currency, envKey: "PAYMENT_DEFAULT_PRICE" };
@@ -666,6 +669,7 @@ export async function initiateMobileMoneyPayment(input = {}) {
     userEmail: clean(input.userEmail, 260).toLowerCase(),
     userId: clean(input.userId, 160),
     userKey: clean(input.userKey, 260),
+    priceVersion: 2,
     amount: price.amount,
     currency: price.currency,
     provider: "flexpay",
@@ -699,7 +703,7 @@ export async function initiateCardPayment(input = {}) {
   if (!orderNumber) throw Object.assign(new Error("FLEXPAY_ORDER_NUMBER_MISSING"), { statusCode: 502 });
   const checkoutUrl = validateCheckoutUrl(provider.url);
   const record = await savePayment({
-    orderNumber, reference, documentType, amount: price.amount, currency: price.currency,
+    orderNumber, reference, documentType, priceVersion: 2, amount: price.amount, currency: price.currency,
     userId: clean(input.userId, 160), userKey: clean(input.userKey, 260), userEmail: clean(input.userEmail, 260).toLowerCase(),
     provider: "flexpay", method: "card", status: "pending", checkoutUrl,
     message: "Finalisez le paiement sur la page securisee FlexPaie.", createdAt: nowIso(),
@@ -981,7 +985,14 @@ export async function verifyPaidPaymentForRequest(req, documentType) {
   }
 
   const price = readPrice(normalizedType);
-  if (!price || !Number.isFinite(Number(fullPayment.amount)) || Number(fullPayment.amount) < price.amount || fullPayment.currency !== price.currency) {
+  // Only honor the old rate for a matching server-side FlexPaie confirmation.
+  const tx = fullPayment.rawCheck?.transaction;
+  const legacy = price?.currency === "USD" && price.amount === 5 && normalizedType !== "businessplan_pack" &&
+    Number(fullPayment.amount) === 3 && !fullPayment.priceVersion && fullPayment.provider === "flexpay" &&
+    fullPayment.reference?.startsWith(`DGPT-${DOCUMENTS[normalizedType].prefix}-`) &&
+    tx?.reference === fullPayment.reference && String(tx.orderNumber) === orderNumber &&
+    Number(tx.amount) === 3 && tx.currency === "USD" && statusFromProviderPayload(fullPayment.rawCheck) === "paid";
+  if (!price || (!legacy && Number(fullPayment.amount) !== price.amount) || fullPayment.currency !== price.currency) {
     return { ok: false, statusCode: 402, body: { ok: false, error: "PAYMENT_AMOUNT_MISMATCH", details: "Le montant ou la devise ne correspond pas au prix du document." } };
   }
   try {

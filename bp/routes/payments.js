@@ -2,6 +2,7 @@
 import express from "express";
 import {
   getPaymentConfig,
+  normalizeDocumentType,
   getOwnedPaymentStatus,
   handleFlexPayCallback,
   initiateMobileMoneyPayment,
@@ -33,6 +34,7 @@ router.get("/health", async (_req, res) => {
 });
 
 router.get("/config", (_req, res) => {
+  res.set("Cache-Control", "no-store");
   const config = getPaymentConfig();
   // Never expose provider credentials to the browser.
   return res.json({
@@ -46,6 +48,20 @@ router.get("/config", (_req, res) => {
     documents: config.documents,
     missing: config.configured ? undefined : config.missing,
   });
+});
+
+// A stale browser must refresh its quote before starting a higher debit.
+router.post(["/mobile-money", "/card"], (req, res, next) => {
+  const type = normalizeDocumentType(req.body?.documentType);
+  const products = getPaymentConfig().documents;
+  if (!Object.hasOwn(products, type)) return res.status(400).json({ error: "INVALID_DOCUMENT_TYPE" });
+  const price = products[type];
+  if (type !== "businessplan_pack" &&
+      (req.body.expectedAmount !== price.amount || req.body.expectedCurrency !== price.currency)) {
+    return res.status(409).json({ ok: false, error: "PRICE_CHANGED",
+      details: "Tarif mis à jour. Actualisez la page pour voir le prix avant de payer. Aucun paiement lancé." });
+  }
+  next();
 });
 
 router.post("/mobile-money", async (req, res) => {

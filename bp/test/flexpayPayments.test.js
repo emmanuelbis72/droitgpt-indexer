@@ -44,7 +44,7 @@ test("mobile and check use configured URLs and a single Bearer prefix", async (t
       const data = JSON.parse(options.body);
       reference = data.reference;
       assert.equal(data.type, "1");
-      assert.equal(data.amount, "3");
+      assert.equal(data.amount, "5");
       assert.equal(data.currency, "USD");
       assert.ok(!options.body.includes("test-token"));
       assert.equal(data.merchant, "test-merchant");
@@ -56,7 +56,7 @@ test("mobile and check use configured URLs and a single Bearer prefix", async (t
     assert.equal(options.method, "GET");
     assert.equal(url, check + "/test-mobile-order");
     return Response.json({ code: "0", transaction: { orderNumber: "test-mobile-order", reference,
-      status: "0", amount: "3", amountCustomer: "3.08", currency: "USD" } });
+      status: "0", amount: "5", amountCustomer: "5.08", currency: "USD" } });
   });
   const original = process.env;
   try {
@@ -159,7 +159,7 @@ test("FlexPaie pending, refund and cancellation statuses do not grant access", a
       assert.equal(url, "https://corporateapi.flexpay.cd/api/rest/v1/paymentService");
       return Response.json({ code: "0", orderNumber });
     }
-    return Response.json({ code: "0", transaction: { orderNumber, status, amount: "3", currency: "USD" } });
+    return Response.json({ code: "0", transaction: { orderNumber, status, amount: "5", currency: "USD" } });
   });
   for (status of [1, 2, 3, 4, 5]) {
     const payment = await initiateMobileMoneyPayment(input);
@@ -171,7 +171,7 @@ test("an unknown transaction is checked again and can become paid", async () => 
   const replies = [
     { code: "0", orderNumber: "test-recover-unknown" },
     { code: "1", message: "Aucune transaction trouvee", transaction: null },
-    { code: "0", transaction: { orderNumber: "test-recover-unknown", status: "0", amount: "3", currency: "USD" } },
+    { code: "0", transaction: { orderNumber: "test-recover-unknown", status: "0", amount: "5", currency: "USD" } },
   ];
   let calls = 0;
   globalThis.fetch = async (_url, options) => {

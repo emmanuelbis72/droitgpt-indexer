@@ -13,7 +13,7 @@ Object.assign(process.env, {
   FLEXPAY_ENABLED: "true", FLEXPAY_PAYMENT_REQUIRED: "true",
   FLEXPAY_TOKEN: "fake-test-token", FLEXPAY_MERCHANT: "fake-test-merchant",
   FLEXPAY_CALLBACK_URL: "https://example.invalid/callback", FLEXPAY_CURRENCY: "USD",
-  PAYMENT_PRICE_BUSINESSPLAN_USD: "3", FLEXPAY_DISABLE_QDRANT_STORE: "true",
+  PAYMENT_PRICE_BUSINESSPLAN_USD: "5", FLEXPAY_DISABLE_QDRANT_STORE: "true",
   GENERATION_JOBS_DB_PATH: path.join(dir, "jobs.json"), PAYMENT_CLAIMS_DIR: path.join(dir, "claims"),
 });
 const payments = await import("../core/flexpayPayments.js");
@@ -31,7 +31,7 @@ function req(order, sub = "owner") {
   return { headers: { authorization: `Bearer ${token(sub)}`, "x-payment-order": order, "x-generation-user": `user:${sub}` }, body: {} };
 }
 async function seed(id, extra = {}) {
-  await putJob({ id, orderNumber: id, documentType: "businessplan", status: "paid", amount: 3, currency: "USD", userKey: "user:owner", ...extra }, { namespace: "payments" });
+  await putJob({ id, orderNumber: id, documentType: "businessplan", status: "paid", amount: 5, currency: "USD", userKey: "user:owner", ...extra }, { namespace: "payments" });
 }
 
 test("forged ownership headers without a signed token are rejected", () => {
@@ -74,6 +74,25 @@ test("insufficient amount, invalid amount, currency and wrong products are rejec
     assert.equal((await payments.verifyPaidPaymentForRequest(req(id), "businessplan")).ok, false);
   }
 });
+test("catalogue: seven services at 5 USD, independent pack at 20 USD", () => {
+  const { documents } = payments.getPaymentConfig();
+  assert.equal(Object.keys(documents).length, 8);
+  for (const [type, doc] of Object.entries(documents)) {
+    assert.equal(doc.amount, type === "businessplan_pack" ? 20 : 5);
+    assert.equal(doc.currency, "USD");
+  }
+});
+
+test("only previously issued and verified 3 USD orders remain usable once", async () => {
+  const reference = "DGPT-BP-1234567890000-0123ABCD";
+  for (const [id, extra, valid] of [["old", {}, true], ["new", { priceVersion: 2 }, false], ["no-proof", { rawCheck: null }, false]]) {
+    await seed(id, { provider: "flexpay", reference, amount: 3,
+      rawCheck: { code: "0", transaction: { orderNumber: id, status: "0", reference, amount: "3", currency: "USD" } }, ...extra });
+    assert.equal((await payments.claimPaymentForGeneration(req(id), "businessplan", id)).ok, valid);
+    if (valid) assert.equal((await payments.claimPaymentForGeneration(req(id), "businessplan", "again")).ok, false);
+  }
+});
+
 test("only a confirmed payment may authorize a generation", async () => {
   await seed("failed", { status: "failed" });
   assert.equal((await payments.verifyPaidPaymentForRequest(req("failed"), "businessplan")).body.error, "PAYMENT_NOT_CONFIRMED");
@@ -126,8 +145,8 @@ test("a forged callback cannot create or confirm an order", async () => {
 test("provider success without a verified amount or currency cannot authorize generation", async () => {
   const originalFetch = globalThis.fetch;
   try {
-    for (const [id, tx] of [["no-amount", { currency: "USD" }], ["no-currency", { amount: "3" }],
-      ["wrong-price", { amount: "4", currency: "USD" }], ["wrong-currency", { amount: "3", currency: "CDF" }]]) {
+    for (const [id, tx] of [["no-amount", { currency: "USD" }], ["no-currency", { amount: "5" }],
+      ["wrong-price", { amount: "4", currency: "USD" }], ["wrong-currency", { amount: "5", currency: "CDF" }]]) {
       await seed(id, { status: "pending" });
       globalThis.fetch = async () => new Response(JSON.stringify({ code: "0", transaction: { orderNumber: id, status: "0", ...tx } }));
       assert.equal((await payments.verifyPaidPaymentForRequest(req(id), "businessplan")).body.error, "PAYMENT_AMOUNT_MISMATCH");
@@ -143,7 +162,7 @@ test("phone recovery requires the same verified account and an unused order", as
       reference = JSON.parse(options.body).reference;
       return Response.json({ code: "0", orderNumber: "recover-owned" });
     }
-    return Response.json({ code: "0", transaction: { orderNumber: "recover-owned", reference, status: "0", amount: "3", currency: "USD" } });
+    return Response.json({ code: "0", transaction: { orderNumber: "recover-owned", reference, status: "0", amount: "5", currency: "USD" } });
   };
   try {
     await payments.initiateMobileMoneyPayment({ documentType: "businessplan", phone: "0997123456", ...paymentIdentity(req("")) });

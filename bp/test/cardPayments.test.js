@@ -40,7 +40,7 @@ test("card uses the merchant API contract and server prices; credentials stay se
     assert.ok(!options.body.includes("fake-provider-token"));
     assert.ok(!("authorization" in payload));
     assert.equal(payload.merchant, "test-merchant");
-    assert.equal(payload.amount, "3");
+    assert.equal(payload.amount, "5");
     assert.equal(payload.currency, "USD");
     assert.equal(payload.callback_url, process.env.FLEXPAY_CALLBACK_URL);
     for (const key of ["approve_url", "cancel_url", "decline_url"]) {
@@ -108,7 +108,7 @@ test("card success is checked with Bearer auth and consumed only once", async ()
     if (options.method === "POST") { reference = JSON.parse(options.body).reference; return reply(initReply("card-paid")); }
     assert.equal(url, "https://apicheck.flexpaie.com/api/rest/v1/check/card-paid");
     assert.equal(options.headers.Authorization, "Bearer fake-provider-token");
-    return reply({ code: "0", transaction: { orderNumber: "card-paid", reference, status: "0", amount: "3.00", currency: "USD" } });
+    return reply({ code: "0", transaction: { orderNumber: "card-paid", reference, status: "0", amount: "5.00", currency: "USD" } });
   };
   await payments.initiateCardPayment(input());
   const checked = await payments.getOwnedPaymentStatus(request("card-paid"), "card-paid");
@@ -122,7 +122,7 @@ test("card success is checked with Bearer auth and consumed only once", async ()
 
 test("a provider response for another order cannot confirm this payment", async () => {
   globalThis.fetch = async (_url, options) => options.method === "POST" ? reply(initReply("card-mismatch"))
-    : reply({ code: "0", transaction: { orderNumber: "someone-else", status: "0", amount: "3", currency: "USD" } });
+    : reply({ code: "0", transaction: { orderNumber: "someone-else", status: "0", amount: "5", currency: "USD" } });
   await payments.initiateCardPayment(input());
   assert.equal((await payments.getOwnedPaymentStatus(request("card-mismatch"), "card-mismatch")).status, "pending");
 });
@@ -139,9 +139,18 @@ test("card HTTP route authenticates users and ignores buyer price and ownership 
   globalThis.fetch = async (target, options) => String(target).startsWith("http://127.0.0.1:") ? originalFetch(target, options) : reply(initReply("card-http"));
   try {
     assert.equal((await fetch(url, { method: "POST" })).status, 401);
-    const response = await fetch(url, { method: "POST", headers: { ...request("").headers, "Content-Type": "application/json" }, body: JSON.stringify({ ...input(), userKey: "user:attacker" }) });
+    for (const channel of ["card", "mobile-money"]) {
+      for (const expectedAmount of [3, undefined]) {
+        const stale = await fetch(url.replace(/card$/, channel), { method: "POST",
+          headers: { ...request("").headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ documentType: "businessplan", expectedAmount, expectedCurrency: "USD" }) });
+        assert.equal(stale.status, 409);
+        assert.equal((await stale.json()).error, "PRICE_CHANGED");
+      }
+    }
+    const response = await fetch(url, { method: "POST", headers: { ...request("").headers, "Content-Type": "application/json" }, body: JSON.stringify({ ...input(), expectedAmount: 5, expectedCurrency: "USD", userKey: "user:attacker" }) });
     assert.equal(response.status, 202);
-    assert.equal((await response.json()).payment.amount, 3);
+    assert.equal((await response.json()).payment.amount, 5);
     await assert.rejects(payments.getOwnedPaymentStatus(request("card-http", "attacker"), "card-http"), /PAYMENT_NOT_FOUND/);
   } finally {
     server.closeAllConnections();
