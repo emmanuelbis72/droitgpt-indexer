@@ -158,7 +158,7 @@ function getToken() {
 }
 
 function getMobileUrl() {
-  return clean(process.env.FLEXPAY_MOBILE_URL || "https://backend.flexpay.cd/api/rest/v1/paymentService", 1000);
+  return clean(process.env.FLEXPAY_MOBILE_URL || "https://corporateapi.flexpay.cd/api/rest/v1/paymentService", 1000);
 }
 
 function getCheckBaseUrl() {
@@ -166,7 +166,7 @@ function getCheckBaseUrl() {
 }
 
 function getCardUrl() {
-  return clean(process.env.FLEXPAY_CARD_URL || "https://cardpayment.flexpay.cd/v1.1/pay", 1000);
+  return clean(process.env.FLEXPAY_CARD_URL || getMobileUrl(), 1000);
 }
 
 function getCardReturnBase() {
@@ -340,13 +340,20 @@ export async function getOwnedPaymentStatus(req, orderNumber) {
   return claim && payment ? { ...payment, consumedAt: payment.consumedAt || claim.createdAt } : payment;
 }
 
-async function flexFetchJson(url, options = {}) {
+async function flexFetchJson(operation, url, options = {}) {
+  const endpoint = URL.parse(url);
+  if (endpoint?.protocol !== "https:" || endpoint.username || endpoint.password) {
+    throw Object.assign(new Error("FLEXPAY_INVALID_ENDPOINT"), {
+      statusCode: 503,
+      details: "Service de paiement indisponible. Contactez le support DroitGPT.",
+    });
+  }
   const timeoutMs = Math.max(5000, Number(process.env.FLEXPAY_TIMEOUT_MS || 20000));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { ...options, redirect: "error", signal: controller.signal });
-    const text = await response.text().catch(() => "");
+    const text = await response.text();
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
@@ -366,16 +373,30 @@ async function flexFetchJson(url, options = {}) {
     }
     return json || { raw: text };
   } catch (error) {
-    if (error?.name === "AbortError") {
+    const cause = error?.cause?.code;
+    if (error?.name === "AbortError" || cause === "UND_ERR_CONNECT_TIMEOUT" || cause === "ETIMEDOUT") {
       const err = new Error("FLEXPAY_TIMEOUT");
       err.statusCode = 504;
       err.details = "FlexPay n'a pas repondu a temps. Verifiez toute transaction deja en cours avant de lancer un nouveau paiement.";
       throw err;
     }
-    if (error instanceof TypeError && error.message === "fetch failed") {
+    if (error instanceof TypeError && (error.message === "fetch failed" || error.message === "terminated")) {
+      // Never log the URL path (order number), request body or raw provider error.
+      const dns = cause === "ENOTFOUND" || cause === "EAI_AGAIN";
+      const reason = dns || ["ECONNREFUSED", "ECONNRESET", "UND_ERR_SOCKET", "CERT_HAS_EXPIRED",
+        "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID"].includes(cause) ? cause : "NETWORK";
+      console.warn("[PAYMENTS] FlexPaie network failure", { operation, host: endpoint.hostname, reason });
+      if (dns) {
+        throw Object.assign(new Error("FLEXPAY_DNS_UNAVAILABLE"), {
+          statusCode: 503,
+          details: operation === "check"
+            ? "Vérification du paiement indisponible. Conservez votre référence et ne payez pas une deuxième fois."
+            : "Service FlexPaie momentanément indisponible. Cette demande n’a pas pu être envoyée. Réessayez plus tard.",
+        });
+      }
       throw Object.assign(new Error("FLEXPAY_UNREACHABLE"), {
         statusCode: 502,
-        details: "Le serveur ne parvient pas a joindre FlexPay. Veuillez reessayer plus tard.",
+        details: "Connexion à FlexPaie interrompue. Vérifiez si vous avez été débité avant de relancer un paiement.",
       });
     }
     throw error;
@@ -390,7 +411,7 @@ function statusFromProviderPayload(payload = {}) {
   const code = String(payload.code ?? "").trim();
 
   if (code === "0" && txStatus === "0") return "paid";
-  if (txStatus === "1") return "failed";
+  if (["1", "3", "4", "5"].includes(txStatus)) return "failed";
   if (["failed", "fail", "cancelled", "canceled", "declined"].includes(String(payload.status || "").toLowerCase())) {
     return "failed";
   }
@@ -582,6 +603,25 @@ async function patchStoredPayment(orderNumber, patch = {}) {
   return savePayment(next);
 }
 
+// FlexPaie Payment Service 2.1: both channels use Bearer auth and the same JSON contract.
+function sendPaymentRequest(method, { reference, price, phone, documentType }) {
+  const card = method === "card";
+  const channel = card ? {
+    type: "2",
+    approve_url: cardReturnUrl(documentType, reference, "approved"),
+    cancel_url: cardReturnUrl(documentType, reference, "cancelled"),
+    decline_url: cardReturnUrl(documentType, reference, "declined"),
+  } : { type: "1", phone };
+  return flexFetchJson(method, card ? getCardUrl() : getMobileUrl(), {
+    method: "POST",
+    headers: { Authorization: getToken(), "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({
+      merchant: getMerchant(), reference, amount: String(price.amount), currency: price.currency,
+      callback_url: getCallbackUrl(), ...channel,
+    }),
+  });
+}
+
 export async function initiateMobileMoneyPayment(input = {}) {
   assertFlexPayReady();
   // Do not request money if the service cannot safely reserve its eventual use.
@@ -602,32 +642,12 @@ export async function initiateMobileMoneyPayment(input = {}) {
 
   const phone = normalizePhone(input.phone);
   const reference = makeReference(documentType);
-  const callbackUrl = getCallbackUrl();
-  const payload = {
-    merchant: getMerchant(),
-    type: 1,
-    reference,
-    phone,
-    amount: price.amount,
-    currency: price.currency,
-    callbackUrl,
-  };
-
-  console.log("[PAYMENTS] mobile money init", { documentType, reference, amount: price.amount, currency: price.currency });
-
-  const provider = await flexFetchJson(getMobileUrl(), {
-    method: "POST",
-    headers: {
-      Authorization: getToken(),
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    body: JSON.stringify(payload),
-  });
+  const provider = await sendPaymentRequest("mobile-money", { reference, price, phone, documentType });
 
   if (String(provider?.code ?? "") !== "0") {
-    const message = clean(provider?.message || "Paiement refuse par FlexPay.", 500);
-    throw Object.assign(new Error("FLEXPAY_INIT_FAILED"), { statusCode: 502, details: message, provider });
+    throw Object.assign(new Error("FLEXPAY_INIT_FAILED"), {
+      statusCode: 502, details: "Demande Mobile Money non acceptée par FlexPaie. Vérifiez le numéro ou contactez le support.",
+    });
   }
 
   const orderNumber = clean(provider?.orderNumber || provider?.order_number || "", 120);
@@ -669,23 +689,7 @@ export async function initiateCardPayment(input = {}) {
   const price = readPrice(documentType);
   if (!price) throw Object.assign(new Error("PRICE_NOT_CONFIGURED"), { statusCode: 503 });
   const reference = makeReference(documentType);
-  // FlexPaie Card v1.1: only the server supplies the merchant, amount and return URLs.
-  const provider = await flexFetchJson(getCardUrl(), {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({
-      authorization: getToken(),
-      merchant: getMerchant(),
-      reference,
-      amount: String(price.amount),
-      currency: price.currency,
-      description: `DroitGPT - ${DOCUMENTS[documentType].label}`,
-      callback_url: getCallbackUrl(),
-      approve_url: cardReturnUrl(documentType, reference, "approved"),
-      cancel_url: cardReturnUrl(documentType, reference, "cancelled"),
-      decline_url: cardReturnUrl(documentType, reference, "declined"),
-    }),
-  });
+  const provider = await sendPaymentRequest("card", { reference, price, documentType });
   if (String(provider?.code ?? "") !== "0") {
     throw Object.assign(new Error("FLEXPAY_CARD_INIT_FAILED"), {
       statusCode: 502, details: "FlexPaie a refuse de creer la page de paiement par carte. Veuillez reessayer ou contacter le support.",
@@ -770,7 +774,7 @@ export async function refreshPaymentStatus(orderNumber) {
   if (!id) throw Object.assign(new Error("ORDER_NUMBER_REQUIRED"), { statusCode: 400 });
 
   const current = await getStoredPayment(id);
-  const provider = await flexFetchJson(buildCheckUrl(id), {
+  const provider = await flexFetchJson("check", buildCheckUrl(id), {
     method: "GET",
     headers: {
       Authorization: getToken(),
@@ -784,7 +788,17 @@ export async function refreshPaymentStatus(orderNumber) {
   }
   const reference = clean(tx.reference || provider.reference || current?.reference || "", 160);
   const documentType = current?.documentType || inferDocumentTypeFromReference(reference);
-  const nextStatus = statusFromProviderPayload(provider);
+  const providerStatus = statusFromProviderPayload(provider);
+  if (providerStatus === "paid" && (!tx.orderNumber || (current?.reference && !tx.reference))) {
+    throw Object.assign(new Error("FLEXPAY_TRANSACTION_MISMATCH"), { statusCode: 502 });
+  }
+  // Check.amount is the merchant's amount. amountCustomer may include operator fees.
+  const amountMismatch = providerStatus === "paid" && (
+    !["number", "string"].includes(typeof tx.amount) || !Number.isFinite(Number(tx.amount)) ||
+    Number(tx.amount) <= 0 || Number(tx.amount) !== Number(current?.amount) ||
+    clean(tx.currency, 8).toUpperCase() !== current?.currency
+  );
+  const nextStatus = amountMismatch ? "failed" : providerStatus;
   const paidAt = nextStatus === "paid" ? current?.paidAt || nowIso() : current?.paidAt || null;
   const failedAt = nextStatus === "failed" ? current?.failedAt || nowIso() : current?.failedAt || null;
 
@@ -792,8 +806,7 @@ export async function refreshPaymentStatus(orderNumber) {
     reference,
     documentType: documentType || current?.documentType || "unknown",
     status: nextStatus,
-    amount: nextStatus === "paid" ? Number(tx.amount) || 0 : current?.amount || null,
-    currency: nextStatus === "paid" ? clean(tx.currency, 8).toUpperCase() : current?.currency || getCurrency(),
+    amountMismatch,
     provider: "flexpay",
     message: clean(provider?.message || current?.message || "", 500),
     rawCheck: provider,
@@ -950,6 +963,9 @@ export async function verifyPaidPaymentForRequest(req, documentType) {
     };
   }
 
+  if (fullPayment.amountMismatch) {
+    return { ok: false, statusCode: 402, body: { ok: false, error: "PAYMENT_AMOUNT_MISMATCH", details: "Montant ou devise non conforme. Contactez le support avant de repayer." } };
+  }
   if (fullPayment.status !== "paid") {
     return {
       ok: false,

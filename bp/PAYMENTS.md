@@ -21,14 +21,18 @@ commettre les secrets. Les changements sont actifs apres deploiement.
   il reste prioritaire pour ne pas abandonner des reservations anterieures.
   Ne pas changer de stockage de reservations sans migration des anciennes cles.
 - `FLEXPAY_ENABLED=true`, `FLEXPAY_PAYMENT_REQUIRED=true`.
-- `FLEXPAY_CARD_ENABLED=true` : active la carte lorsque le compte marchand est autorise.
-- `FLEXPAY_CARD_URL=https://cardpayment.flexpay.cd/v1.1/pay` : URL fournie dans
-  l'integration du marchand ROBOTECH.
+- `FLEXPAY_CARD_ENABLED=false` : conserver la carte desactivee jusqu'a validation du marchand.
+- `FLEXPAY_CARD_URL=https://corporateapi.flexpay.cd/api/rest/v1/paymentService`.
 - `FLEXPAY_CARD_RETURN_URL=https://www.droitgpt.com/payments/return`.
-- `FLEXPAY_MOBILE_URL=https://backend.flexpay.cd/api/rest/v1/paymentService`.
+- `FLEXPAY_MOBILE_URL=https://corporateapi.flexpay.cd/api/rest/v1/paymentService`.
 - `FLEXPAY_CHECK_URL=https://apicheck.flexpaie.com/api/rest/v1/check`.
 - `FLEXPAY_CALLBACK_URL=https://businessplan-v9yy.onrender.com/payments/flexpay/callback`.
 - `FLEXPAY_CURRENCY=USD` et `PAYMENT_PRICE_<PRODUIT>_USD` : prix serveur.
+
+FlexPaie 2.1 utilise le meme endpoint POST pour Mobile Money (type "1") et
+carte (type "2"), avec `callback_url` et le jeton Bearer uniquement en en-tete.
+Le code 0 a l'initialisation ne valide pas le paiement. Check doit confirmer
+la commande et le montant marchand (`amount`, hors frais de `amountCustomer`).
 
 La carte utilise une page hebergee chez le prestataire, ouverte dans un nouvel
 onglet pour conserver le formulaire DroitGPT. Aucun numero de carte ou CVV n'est

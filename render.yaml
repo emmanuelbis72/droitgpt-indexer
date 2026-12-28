@@ -92,7 +92,9 @@ services:
       - key: FLEXPAY_MERCHANT
         sync: false
       - key: FLEXPAY_MOBILE_URL
-        value: "https://backend.flexpay.cd/api/rest/v1/paymentService"
+        value: "https://corporateapi.flexpay.cd/api/rest/v1/paymentService"
+      - key: FLEXPAY_CARD_URL
+        value: "https://corporateapi.flexpay.cd/api/rest/v1/paymentService"
       - key: FLEXPAY_CHECK_URL
         value: "https://apicheck.flexpaie.com/api/rest/v1/check"
       - key: FLEXPAY_CALLBACK_URL

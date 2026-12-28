@@ -126,9 +126,10 @@ test("a forged callback cannot create or confirm an order", async () => {
 test("provider success without a verified amount or currency cannot authorize generation", async () => {
   const originalFetch = globalThis.fetch;
   try {
-    for (const [id, tx] of [["no-amount", { currency: "USD" }], ["no-currency", { amount: "3" }]]) {
+    for (const [id, tx] of [["no-amount", { currency: "USD" }], ["no-currency", { amount: "3" }],
+      ["wrong-price", { amount: "4", currency: "USD" }], ["wrong-currency", { amount: "3", currency: "CDF" }]]) {
       await seed(id, { status: "pending" });
-      globalThis.fetch = async () => new Response(JSON.stringify({ code: "0", transaction: { status: "0", ...tx } }));
+      globalThis.fetch = async () => new Response(JSON.stringify({ code: "0", transaction: { orderNumber: id, status: "0", ...tx } }));
       assert.equal((await payments.verifyPaidPaymentForRequest(req(id), "businessplan")).body.error, "PAYMENT_AMOUNT_MISMATCH");
     }
   } finally { globalThis.fetch = originalFetch; }
@@ -136,9 +137,14 @@ test("provider success without a verified amount or currency cannot authorize ge
 
 test("phone recovery requires the same verified account and an unused order", async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (_url, options) => new Response(JSON.stringify(options.method === "POST"
-    ? { code: "0", orderNumber: "recover-owned" }
-    : { code: "0", transaction: { status: "0", amount: "3", currency: "USD" } }));
+  let reference;
+  globalThis.fetch = async (_url, options) => {
+    if (options.method === "POST") {
+      reference = JSON.parse(options.body).reference;
+      return Response.json({ code: "0", orderNumber: "recover-owned" });
+    }
+    return Response.json({ code: "0", transaction: { orderNumber: "recover-owned", reference, status: "0", amount: "3", currency: "USD" } });
+  };
   try {
     await payments.initiateMobileMoneyPayment({ documentType: "businessplan", phone: "0997123456", ...paymentIdentity(req("")) });
     await payments.getPaymentStatus("recover-owned");

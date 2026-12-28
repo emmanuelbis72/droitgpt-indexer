@@ -26,16 +26,19 @@ function request(orderNumber, sub = "owner") {
   return { headers: { authorization: `Bearer ${head}.${body}.${sig}`, "x-payment-order": orderNumber } };
 }
 function input() { return { documentType: "businessplan", userId: "owner", userKey: "user:owner", amount: 0.01, currency: "CDF", approve_url: "https://attacker.invalid" }; }
-function initReply(order) { return { code: "0", orderNumber: order, url: "https://cardpayment.flexpay.cd/checkout/test" }; }
+function initReply(order) { return { code: "0", orderNumber: order, url: "https://gwvisa.flexpay.cd/checkout/test" }; }
 function reply(data) { return new Response(JSON.stringify(data)); }
 
 test("card uses the merchant API contract and server prices; credentials stay server-side", async () => {
   globalThis.fetch = async (url, options) => {
-    assert.equal(url, "https://cardpayment.flexpay.cd/v1.1/pay");
+    assert.equal(url, "https://corporateapi.flexpay.cd/api/rest/v1/paymentService");
     assert.equal(options.method, "POST");
     assert.equal(options.redirect, "error");
     const payload = JSON.parse(options.body);
-    assert.equal(payload.authorization, "Bearer fake-provider-token");
+    assert.equal(options.headers.Authorization, "Bearer fake-provider-token");
+    assert.equal(payload.type, "2");
+    assert.ok(!options.body.includes("fake-provider-token"));
+    assert.ok(!("authorization" in payload));
     assert.equal(payload.merchant, "test-merchant");
     assert.equal(payload.amount, "3");
     assert.equal(payload.currency, "USD");
