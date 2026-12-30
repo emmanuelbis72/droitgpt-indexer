@@ -154,6 +154,51 @@ test("provider success without a verified amount or currency cannot authorize ge
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("Mobile Money check with only the order in reference unlocks one NGO job for its owner", async (t) => {
+  const id = "ngo-mobile-check";
+  const input = { documentType: "ngo_project", phone: "0997123456", ...paymentIdentity(req("")) };
+  let status = "2";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "POST") return Response.json({ code: "0", orderNumber: id });
+    assert.ok(url.endsWith("/" + id));
+    return Response.json({ code: "0", transaction: { reference: id, amount: "5.0", currency: "USD", status, channel: "ai" } });
+  });
+  const init = await payments.initiateMobileMoneyPayment(input);
+  const pending = await payments.handleFlexPayCallback({ orderNumber: id, code: "0", reference: init.reference });
+  assert.equal(pending.status, "pending");
+  assert.equal(pending.reference, init.reference);
+  status = "0";
+  const paid = await payments.getOwnedPaymentStatus(req(id), id);
+  assert.equal(paid.status, "paid");
+  assert.equal(paid.reference, init.reference);
+  assert.equal((await payments.recoverPaymentByPhone(input)).orderNumber, id);
+  assert.equal((await payments.verifyPaidPaymentForRequest(req(id, "other"), "ngo_project")).ok, false);
+  assert.equal((await payments.verifyPaidPaymentForRequest(req(id), "businessplan")).ok, false);
+  assert.equal((await payments.claimPaymentForGeneration(req(id), "ngo_project", "ngo-1")).ok, true);
+  assert.equal((await payments.claimPaymentForGeneration(req(id), "ngo_project", "ngo-2")).ok, false);
+});
+
+test("reference-only responses cannot override conflicting identifiers, initiation or price", async (t) => {
+  let tx;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ code: "0", transaction: tx }));
+  for (const [name, fields, local] of [
+    ["different", { reference: "other" }], ["contradiction", { orderNumber: "other" }],
+    ["missing", { reference: null }], ["merchant", { merchant: "other" }],
+    ["unbound", {}, { rawInit: null }], ["wrong-init", {}, { rawInit: { code: "0", orderNumber: "other" } }],
+    ["card", {}, { method: "card" }], ["price", { amount: "4" }], ["currency", { currency: "CDF" }],
+  ]) {
+    const id = "mobile-" + name;
+    const reference = "DGPT-BP-" + name;
+    await seed(id, { reference, status: "pending", method: "mobile_money", provider: "flexpay",
+      rawInit: { code: "0", orderNumber: id }, ...local });
+    tx = { reference: id, amount: "5", currency: "USD", status: "0", ...fields };
+    const result = await payments.getOwnedPaymentStatus(req(id), id);
+    assert.equal(result.verificationRequired, true, name);
+    assert.equal(result.reference, reference);
+    assert.equal((await payments.verifyPaidPaymentForRequest(req(id), "businessplan")).ok, false, name);
+  }
+});
+
 test("phone recovery requires the same verified account and an unused order", async () => {
   const originalFetch = globalThis.fetch;
   let reference;

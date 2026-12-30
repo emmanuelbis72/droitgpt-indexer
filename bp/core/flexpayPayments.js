@@ -306,6 +306,7 @@ function publicPayment(record) {
     reference: record.reference || null,
     documentType: record.documentType || null,
     status: record.status || "unknown",
+    verificationRequired: Boolean(record.amountMismatch),
     amount: record.amount || null,
     currency: record.currency || null,
     provider: "flexpay",
@@ -772,6 +773,30 @@ export async function recoverPaymentByPhone(input = {}) {
   return null;
 }
 
+function checkTransactionIdentity(provider, current, id, paid) {
+  const tx = provider.transaction || {};
+  const reject = (field) => {
+    throw Object.assign(new Error("FLEXPAY_TRANSACTION_MISMATCH"), { statusCode: 502, field });
+  };
+  if (!current || current.orderNumber !== id) reject("local_order");
+  if (provider.orderNumber != null && provider.orderNumber !== id) reject("provider_order");
+  if (provider.reference != null && provider.reference !== current.reference) reject("provider_reference");
+  if (tx.merchant != null && tx.merchant !== getMerchant()) reject("merchant");
+
+  // Mobile Money check can echo the FlexPaie order in reference instead of
+  // returning both identifiers. Bind it to our authenticated initiation, never
+  // to a callback or a client-supplied reference.
+  if (!Object.hasOwn(tx, "orderNumber") && tx.reference === id) {
+    const init = current.rawInit;
+    if (current.method !== "mobile_money" || current.provider !== "flexpay" ||
+        String(init?.code) !== "0" || (init.orderNumber ?? init.order_number) !== id ||
+        !current.reference || current.reference === id) reject("init_order");
+    return;
+  }
+  if ((paid || tx.orderNumber != null) && tx.orderNumber !== id) reject("order");
+  if (current.reference && (paid || tx.reference != null) && tx.reference !== current.reference) reject("reference");
+}
+
 export async function refreshPaymentStatus(orderNumber) {
   assertFlexPayReady();
   const id = clean(orderNumber, 120);
@@ -787,15 +812,10 @@ export async function refreshPaymentStatus(orderNumber) {
   });
 
   const tx = provider?.transaction || {};
-  if ((tx.orderNumber && String(tx.orderNumber) !== id) || (tx.reference && current?.reference && String(tx.reference) !== current.reference)) {
-    throw Object.assign(new Error("FLEXPAY_TRANSACTION_MISMATCH"), { statusCode: 502 });
-  }
-  const reference = clean(tx.reference || provider.reference || current?.reference || "", 160);
-  const documentType = current?.documentType || inferDocumentTypeFromReference(reference);
   const providerStatus = statusFromProviderPayload(provider);
-  if (providerStatus === "paid" && (!tx.orderNumber || (current?.reference && !tx.reference))) {
-    throw Object.assign(new Error("FLEXPAY_TRANSACTION_MISMATCH"), { statusCode: 502 });
-  }
+  checkTransactionIdentity(provider, current, id, providerStatus === "paid");
+  const reference = current.reference || clean(tx.reference, 160);
+  const documentType = current.documentType || inferDocumentTypeFromReference(reference);
   // Check.amount is the merchant's amount. amountCustomer may include operator fees.
   const amountMismatch = providerStatus === "paid" && (
     !["number", "string"].includes(typeof tx.amount) || !Number.isFinite(Number(tx.amount)) ||
@@ -827,18 +847,16 @@ export async function getPaymentStatus(orderNumber, { refreshFailed = false } = 
   if (!id) throw Object.assign(new Error("ORDER_NUMBER_REQUIRED"), { statusCode: 400 });
 
   let record = await getStoredPayment(id);
-  if (!record && getPaymentConfig().configured) {
-    try {
-      return await refreshPaymentStatus(id);
-    } catch {
-      return null;
-    }
-  }
+  if (!record) return null;
 
   if ((["pending", "unknown"].includes(record?.status) || (refreshFailed && record?.status === "failed")) && getPaymentConfig().configured) {
     try {
       return await refreshPaymentStatus(id);
     } catch (error) {
+      if (error.message === "FLEXPAY_TRANSACTION_MISMATCH") {
+        console.warn("[PAYMENTS] verification required:", error.field);
+        return { ...publicPayment(record), verificationRequired: true, checkoutUrl: null };
+      }
       console.warn("[PAYMENTS] status refresh failed:", String(error?.message || error));
     }
     record = await getStoredPayment(id);
@@ -852,7 +870,7 @@ export async function handleFlexPayCallback(payload = {}) {
   if (!orderNumber) throw Object.assign(new Error("ORDER_NUMBER_REQUIRED"), { statusCode: 400 });
   if (!(await getStoredPayment(orderNumber))) throw Object.assign(new Error("PAYMENT_NOT_FOUND"), { statusCode: 404 });
 
-  console.log("[PAYMENTS] callback received", { orderNumber, code: payload.code });
+  console.log("[PAYMENTS] callback received");
 
   await patchStoredPayment(orderNumber, {
     rawCallback: payload,
